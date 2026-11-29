@@ -6,6 +6,7 @@ import pathlib
 import sys
 from typing import Any
 
+from . import __version__
 from .backends import default_backend_name
 from .hub import rpc_call
 from .model import resolve_state_dir
@@ -206,7 +207,7 @@ class McpStdioServer:
                         "result": {
                             "protocolVersion": proto,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "zed-threads", "version": "0.1.0"},
+                            "serverInfo": {"name": "zed-threads", "version": __version__},
                         },
                     }
                 )

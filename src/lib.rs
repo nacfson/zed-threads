@@ -72,6 +72,7 @@ impl zed::Extension for ZedThreadsExtension {
         let items = [
             ("ls", "List managed threads"),
             ("create", "Create a new thread"),
+            ("open", "Open an existing thread in a Zed Terminal Thread"),
             ("send", "Send a prompt to an existing thread"),
             ("logs", "Show recent output from a thread"),
             ("delete", "Delete a managed thread"),
@@ -79,7 +80,7 @@ impl zed::Extension for ZedThreadsExtension {
         Ok(items
             .into_iter()
             .map(|(verb, label)| SlashCommandArgumentCompletion {
-                label: format!("{verb} — {label}"),
+                label: format!("{verb} - {label}"),
                 new_text: format!("{verb} "),
                 run_command: verb == "ls",
             })

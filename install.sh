@@ -127,9 +127,9 @@ MANIFEST_JSON=$(cat <<'JSON'
   "manifest": {
     "id": "zed-threads",
     "name": "Zed Threads",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "schema_version": 1,
-    "description": "Create, inspect, message, and delete Zed agent thread sessions from terminal commands and MCP tools.",
+    "description": "Create, attach, inspect, message, and delete live Zed Terminal Threads and Antigravity sessions from terminal commands and MCP tools.",
     "repository": "https://github.com/nacfson/zed-threads",
     "authors": ["nacfson"],
     "lib": {

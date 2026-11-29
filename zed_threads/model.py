@@ -125,15 +125,12 @@ class ThreadRegistry:
     def log_path(self, thread_id: str) -> pathlib.Path:
         return self.threads_dir / f"{thread_id}.log"
 
-    def events_path(self, thread_id: str) -> pathlib.Path:
-        return self.threads_dir / f"{thread_id}.events.jsonl"
-
     def _load_existing(self) -> None:
         for path in sorted(self.threads_dir.glob("thr_*.json")):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 rec = ThreadRecord.from_dict(raw)
-                # Hub restart drops live ACP bridges and dead child processes.
+                # Hub restart resets transient UI attach flags and stale PIDs.
                 rec.ui_bound = False
                 if rec.state in (ThreadState.STARTING.value, ThreadState.RUNNING.value, ThreadState.STOPPING.value):
                     if rec.pid and not _pid_alive(rec.pid):
@@ -240,7 +237,7 @@ class ThreadRegistry:
                 if tid in self._records:
                     self._records.pop(tid, None)
                     removed.append(tid)
-                for path in (self._meta_path(tid), self.log_path(tid), self.events_path(tid)):
+                for path in (self._meta_path(tid), self.log_path(tid)):
                     try:
                         path.unlink()
                     except FileNotFoundError:
@@ -263,26 +260,6 @@ class ThreadRegistry:
             return content
         lines = content.splitlines(keepends=True)
         return "".join(lines[-tail:])
-
-    def append_event(self, thread_id: str, event: dict) -> None:
-        with self._lock:
-            with self.events_path(thread_id).open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event, separators=(",", ":")) + "\n")
-
-    def read_events(self, thread_id: str) -> list[dict]:
-        path = self.events_path(thread_id)
-        if not path.exists():
-            return []
-        events: list[dict] = []
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except Exception:
-                continue
-        return events
 
 
 def _pid_alive(pid: int) -> bool:
