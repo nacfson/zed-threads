@@ -1,8 +1,8 @@
 # zed-threads
 
-Zed plugin, ACP v2 hub, MCP context server, and CLI wrapper for creating, driving, and deleting agent threads from terminal commands.
+Zed plugin, session hub, MCP context server, and CLI wrapper for creating, driving, attaching, and deleting native Zed Terminal Threads from terminal commands.
 
-Stock Zed exposes no native CLI or extension API for deleting live entries in `sidebar_threads` while the editor is open. This repository pairs a Rust WebAssembly Zed plugin with a host session hub and a `zed` CLI shim so any terminal shell or active agent session can spawn, inspect, message, render, and delete worker threads anywhere.
+Stock Zed exposes no native CLI or extension API for spawning or deleting live entries in `sidebar_terminal_threads` from outside the editor. This repository pairs a Rust WebAssembly Zed plugin with an isolated `tmux` session hub and a `zed` CLI shim so any terminal shell or active agent session can open real interactive Antigravity or shell Terminal Threads in Zed and remove them cleanly on delete.
 
 ## Install
 
@@ -12,9 +12,9 @@ cd zed-threads
 ./install.sh
 ```
 
-`install.sh` ships a prebuilt `extension.wasm` component compiled for `wasm32-wasip2`, so target machines need only Python 3. It installs the Zed plugin, merges `agent_servers` and `context_servers` into Zed `settings.json`, binds `ctrl-alt-shift-t` in `keymap.json` to open a `zed-threads` tab, sets `zed-threads` as the default external agent in Zed's SQLite state, and links `zed` and `zed-thread` into `~/.local/bin`.
+`install.sh` ships a prebuilt `extension.wasm` component compiled for `wasm32-wasip2`, so target machines need only Python 3 and `tmux`. It installs the Zed plugin, configures `agent.terminal_init_command` and `context_servers` in Zed `settings.json`, binds `ctrl-alt-shift-t` to `agent::NewTerminalThread` in `keymap.json`, and links `zed` and `zed-thread` into `~/.local/bin`.
 
-When Zed is already running, `install.sh` gracefully restarts Zed onto its open workspaces so the updated settings and default agent selection take effect right away. Pass `./install.sh --no-restart-zed` to skip restarting Zed during installation.
+By default `install.sh` leaves any running Zed process untouched so editor windows and terminals reload settings in place. Pass `--restart-zed` when running outside Zed to restart the editor and clean stale `sidebar_threads` entries offline.
 
 Ensure `~/.local/bin` precedes system Zed binaries on `PATH`. On Flatpak Zed hosts, [bin/zed-threads-launch](bin/zed-threads-launch) automatically crosses from the sandbox to the host via `flatpak-spawn --host`.
 
@@ -23,57 +23,59 @@ Ensure `~/.local/bin` precedes system Zed binaries on `PATH`. On Flatpak Zed hos
 Any flag other than `thread` or `threads` forwards straight to the real Zed executable.
 
 ```bash
-# Create a thread and open a 1-to-1 live tab in Zed's Agent Panel
-TID=$(zed thread create -b shell -t "tests" --wait -p "pytest -q")
+# Create an interactive Antigravity session inside a live Zed Terminal Thread
+TID=$(zed thread create -C ~/Projects/my-repo -t "antigravity")
 
-# Create a headless thread without triggering zed://agent
-HID=$(zed thread create -b agy -t "bg-task" --no-open -p "Summarize git status")
+# Create a stateful shell Terminal Thread and run an initial command
+SID=$(zed thread create -b shell -t "tests" --wait -p "pytest -q")
 
-# List active and completed threads
+# Create a headless worker without triggering a Zed UI tab
+HID=$(zed thread create -b agy --no-open -p "Summarize git status")
+
+# List managed threads
 zed thread ls
 
 # Send another turn to an existing thread
-zed thread send "$TID" "git status -s"
+zed thread send "$SID" "git status -s"
 
-# Read recent output
+# Read captured session output
 zed thread logs "$TID" -n 50
 
-# Re-open or replay a thread transcript into a fresh Zed Agent Panel tab
+# Attach from any terminal or open an unattached thread in Zed
+zed thread attach "$HID"
 zed thread open "$HID"
 
-# Stop processes, release attached Zed terminals, mark [deleted], and remove the thread
-zed thread delete "$TID"
+# Kill the session and close the live Zed Terminal Thread immediately
+zed thread delete "$TID" "$SID"
 ```
 
-Supported backends are `shell`, `agy`, `claude`, `codex`, `opencode`, and `acp`. Every worker process inherits `ZED_THREAD_ID` and `PATH` pointing at the `zed` shim, so an agent inside one thread can spawn and delete sibling or child threads with `zed thread create` and `zed thread delete`. Deleting a parent thread stops and removes all descendant threads recursively.
+When no `-b` flag is given, `zed thread create` defaults to `agy` if the `agy` CLI is installed and falls back to `shell` otherwise. Supported backends are `agy`, `shell`, `claude`, `codex`, `opencode`, and `acp`. Every session scrubs inherited parent-agent tokens such as `ANTIGRAVITY_*` and `CLAUDECODE` and exports `ZED_THREAD_ID`, so agents inside one thread can spawn and delete sibling or child threads recursively.
 
-## Live Zed panel sync
+## Live Zed Terminal Threads
 
-When Zed is running, `zed thread create` triggers `zed://agent` automatically unless `--no-open` or `ZED_THREADS_NO_OPEN=1` is set. Zed spawns or reuses the `zed-threads` ACP bridge process, and the hub binds one dedicated ACP session to that CLI thread and updates its sidebar title via `session_info_update`.
+Each session runs inside a dedicated `tmux` server using `state_dir/tmux.sock` with the `tmux` status bar disabled so Zed renders a native Terminal Thread card.
 
-- **Shell threads.** Live commands execute inside Zed-owned terminal cards via ACP `terminal/create`, mirror output into thread logs, and stay attached until `zed thread delete` sends `terminal/kill` and `terminal/release`.
-- **Agent threads.** Backends such as `agy`, `claude`, `codex`, `opencode`, and `acp` stream user prompts, tool calls, and assistant replies directly into Zed's Agent Panel in real time.
-- **Re-opening threads.** Running `zed thread open <id>` opens a new Agent Panel tab and replays the saved `.events.jsonl` transcript into that session.
-- **Deletion markers.** Because Zed's extension host offers no live SQLite sidebar delete API, `zed thread delete` marks the bound session title with `[deleted] <title>` in Zed while terminating child processes and terminals.
+- **Zero-click UI attach.** When Zed is running and `--no-open` or `ZED_THREADS_NO_OPEN=1` is not set, creating a thread focuses Zed if another window is active, sends `ctrl-alt-shift-t` to open a new Zed Terminal Thread, and claims `agent.terminal_init_command` to `exec` `zed-threads-launch attach` inside that tab.
+- **Manual tabs stay clean.** Clicking `+` for a manual Terminal Thread in Zed sees an empty attach queue, receives a no-op `:` from `terminal-init`, and starts a normal user shell.
+- **Live sidebar removal.** Running `zed thread delete` kills the underlying `tmux` session so the attached PTY exits with status `0`. Zed detects the clean exit, closes the Terminal Thread pane, and removes its row from `sidebar_terminal_threads` while the editor stays open.
 
-## Zed plugin and ACP bridge
+## Zed plugin and MCP server
 
-The Rust extension in [src/lib.rs](src/lib.rs) and the host ACP bridge expose three integration points.
+The Rust extension in [src/lib.rs](src/lib.rs) exposes two extension capabilities alongside the host hub.
 
-- **MCP context server.** Exposes `thread_create`, `thread_list`, `thread_send`, `thread_logs`, and `thread_delete` tools to Zed native and external agents.
-- **Slash command.** Adds `/threads` in the Agent Panel for listing, creating, messaging, inspecting logs, and deleting threads.
-- **Keybinding and ACP bridge.** Registers `zed-threads` in `settings.json` and maps `ctrl-alt-shift-t` in `keymap.json` to launch a new `zed-threads` thread in the Agent Panel.
+- **MCP context server.** Exposes `thread_create`, `thread_list`, `thread_send`, `thread_logs`, and `thread_delete` tools to Zed agents.
+- **Slash command.** Adds `/threads` in the Agent Panel for quick listing, creation, messaging, log inspection, and deletion.
 
 ## Offline Zed SQLite cleanup
 
-While Zed is closed, remove archived or deleted sidebar items and orphaned subagent rows from Zed's own databases with `prune`.
+While Zed is closed, remove archived or legacy `sidebar_threads` entries, `sidebar_terminal_threads` rows, and orphaned `threads.db` subagents with `prune`.
 
 ```bash
 zed thread prune --dry-run
 zed thread prune
 ```
 
-`prune` checks whether Zed is running before modifying `sidebar_threads` or `threads.db` and deletes matching `parent_id` descendants together.
+`prune` checks whether Zed is running before writing to Zed SQLite databases and deletes matching `parent_id` descendants together.
 
 ## Development and tests
 

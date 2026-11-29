@@ -6,7 +6,7 @@ PREFIX="${ZED_THREADS_HOME:-$HOME/.local/share/zed-threads}"
 BIN_DIR="${ZED_THREADS_BIN_DIR:-$HOME/.local/bin}"
 EXPLICIT_CONFIG_DIR=""
 EXPLICIT_DATA_DIR=""
-NO_RESTART_ZED=0
+NO_RESTART_ZED=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -25,6 +25,10 @@ while [ $# -gt 0 ]; do
     --zed-data-dir)
       EXPLICIT_DATA_DIR="$2"
       shift 2
+      ;;
+    --restart-zed)
+      NO_RESTART_ZED=0
+      shift
       ;;
     --no-restart-zed)
       NO_RESTART_ZED=1
@@ -180,9 +184,9 @@ PY
 
   PYTHONPATH="$PREFIX" python3 - "$d" <<'PY'
 import pathlib, sys
-from zed_threads.jsonc import configure_zed_selected_agent
+from zed_threads.jsonc import configure_zed_terminal_threads
 from zed_threads.prune import is_zed_running
-configure_zed_selected_agent(pathlib.Path(sys.argv[1]), zed_running=is_zed_running())
+configure_zed_terminal_threads(pathlib.Path(sys.argv[1]), zed_running=is_zed_running())
 PY
 done
 
@@ -205,7 +209,7 @@ if [ "$RESTART_ZED" -eq 1 ]; then
   fi
   for _ in $(seq 40); do
     if pgrep -x zed-editor >/dev/null 2>&1; then
-      sleep 3
+      sleep 4
       break
     fi
     sleep 0.2

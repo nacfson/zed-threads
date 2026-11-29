@@ -4,11 +4,14 @@ import argparse
 import json
 import os
 import pathlib
+import shlex
+import subprocess
 import sys
 import urllib.parse
 from typing import Any
 
-from .hub import AcpBridgeServer, ThreadHubDaemon, ping_daemon, rpc_call
+from .backends import default_backend_name, tmux_sock_path
+from .hub import ThreadHubDaemon, ping_daemon, rpc_call
 from .mcp_server import McpStdioServer
 from .model import BackendKind, resolve_bin_dir, resolve_state_dir
 from .prune import is_zed_running, prune_zed_databases
@@ -25,10 +28,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
     parent = os.environ.get("ZED_THREAD_ID") or None
     no_open = bool(args.no_open) or os.environ.get("ZED_THREADS_NO_OPEN") == "1"
     open_ui = (not no_open) and (bool(args.open) or is_zed_running())
+    backend = args.backend or default_backend_name()
     res = rpc_call(
         {
             "op": "create",
-            "backend": args.backend,
+            "backend": backend,
             "cwd": cwd,
             "title": args.title or "",
             "prompt": args.prompt,
@@ -145,6 +149,54 @@ def _cmd_open(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_terminal_init(args: argparse.Namespace) -> int:
+    try:
+        sdir = resolve_state_dir(args.state_dir)
+        if not ping_daemon(sdir):
+            print(":")
+            return 0
+        res = rpc_call(
+            {"op": "claim_terminal_init", "cwd": os.getcwd()},
+            state_dir=sdir,
+            timeout=1.5,
+            autostart=False,
+        )
+        if res.get("claimed") and res.get("thread_id"):
+            tid = str(res["thread_id"])
+            launcher = resolve_bin_dir() / "zed-threads-launch"
+            print(
+                f"exec {shlex.quote(str(launcher))} --state-dir {shlex.quote(str(sdir))} attach {shlex.quote(tid)}"
+            )
+            return 0
+    except Exception:
+        pass
+    print(":")
+    return 0
+
+
+def _cmd_attach(args: argparse.Namespace) -> int:
+    sdir = resolve_state_dir(args.state_dir)
+    tid = args.thread_id
+    if not os.environ.get("TERM") or os.environ.get("TERM") == "dumb":
+        os.environ["TERM"] = "xterm-256color"
+    title = tid
+    try:
+        res = rpc_call({"op": "mark_attached", "thread_id": tid}, state_dir=sdir, timeout=2.0, autostart=False)
+        if res.get("ok"):
+            title = f"{res['thread'].get('title') or tid} [{tid}]"
+    except Exception:
+        pass
+    sys.stdout.write(f"\033]0;{title}\007\033]2;{title}\007")
+    sys.stdout.flush()
+    sock = tmux_sock_path(sdir)
+    # Exit 0 even when killed externally so Zed emits Event::CloseTerminal without keyboard input.
+    subprocess.run(
+        ["tmux", "-S", str(sock), "-f", "/dev/null", "attach-session", "-t", tid],
+        check=False,
+    )
+    return 0
+
+
 def _cmd_delete(args: argparse.Namespace) -> int:
     sdir = resolve_state_dir(args.state_dir)
     res = rpc_call(
@@ -184,6 +236,7 @@ def _cmd_prune(args: argparse.Namespace) -> int:
         mode = "dry-run" if report.dry_run else "pruned"
         print(
             f"{mode}: sidebar_threads={report.sidebar_threads_deleted} "
+            f"sidebar_terminal_threads={report.sidebar_terminal_threads_deleted} "
             f"threads_db={report.threads_db_deleted}"
         )
     return 0
@@ -197,12 +250,6 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         return 0
     daemon = ThreadHubDaemon(state_dir=sdir, bin_dir=resolve_bin_dir())
     daemon.serve_forever()
-    return 0
-
-
-def _cmd_acp(args: argparse.Namespace) -> int:
-    sdir = resolve_state_dir(args.state_dir)
-    AcpBridgeServer(state_dir=sdir).run()
     return 0
 
 
@@ -224,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_create = sub.add_parser("create", help="Create a new thread session.")
-    p_create.add_argument("-b", "--backend", default="shell", choices=[b.value for b in BackendKind])
+    p_create.add_argument("-b", "--backend", default=None, choices=[b.value for b in BackendKind])
     p_create.add_argument("-C", "--cwd", default=None)
     p_create.add_argument("-t", "--title", default=None)
     p_create.add_argument("-p", "--prompt", default=None)
@@ -260,10 +307,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=_cmd_status)
 
-    p_open = sub.add_parser("open", help="Open Zed Agent Panel for a prompt or existing thread.")
+    p_open = sub.add_parser("open", help="Open Zed Terminal Thread for an existing thread.")
     p_open.add_argument("thread_id", nargs="?", default=None)
     p_open.add_argument("-p", "--prompt", default=None)
     p_open.set_defaults(func=_cmd_open)
+
+    p_init = sub.add_parser("terminal-init", help="Internal hook called by Zed terminal_init_command.")
+    p_init.set_defaults(func=_cmd_terminal_init)
+
+    p_attach = sub.add_parser("attach", help="Attach interactively to a managed thread session.")
+    p_attach.add_argument("thread_id")
+    p_attach.set_defaults(func=_cmd_attach)
 
     p_del = sub.add_parser("delete", aliases=["rm"], help="Stop and delete one or more threads.")
     p_del.add_argument("thread_ids", nargs="+")
@@ -283,9 +337,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon = sub.add_parser("daemon", help="Run or stop the hub daemon.")
     p_daemon.add_argument("--stop", action="store_true")
     p_daemon.set_defaults(func=_cmd_daemon)
-
-    p_acp = sub.add_parser("acp", help="Run the ACP v2 bridge over stdio.")
-    p_acp.set_defaults(func=_cmd_acp)
 
     p_mcp = sub.add_parser("mcp", help="Run the MCP stdio server.")
     p_mcp.set_defaults(func=_cmd_mcp)

@@ -6,6 +6,7 @@ import pathlib
 import sys
 from typing import Any
 
+from .backends import default_backend_name
 from .hub import rpc_call
 from .model import resolve_state_dir
 from .prune import is_zed_running
@@ -13,7 +14,7 @@ from .prune import is_zed_running
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "thread_create",
-        "description": "Create a managed Zed thread session and optionally run its initial prompt.",
+        "description": "Create a managed Zed Terminal Thread session and optionally send an initial prompt.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -21,7 +22,7 @@ TOOLS: list[dict[str, Any]] = [
                 "backend": {
                     "type": "string",
                     "enum": ["shell", "agy", "claude", "codex", "opencode", "acp"],
-                    "default": "shell",
+                    "description": "Backend session type (defaults to agy when installed, else shell).",
                 },
                 "cwd": {"type": "string", "description": "Working directory for the thread."},
                 "title": {"type": "string", "description": "Human-readable title."},
@@ -130,7 +131,7 @@ class McpStdioServer:
             res = rpc_call(
                 {
                     "op": "create",
-                    "backend": args.get("backend") or "shell",
+                    "backend": args.get("backend") or default_backend_name(),
                     "cwd": args.get("cwd") or os.getcwd(),
                     "title": args.get("title") or "",
                     "prompt": args.get("prompt"),

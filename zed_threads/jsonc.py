@@ -3,11 +3,18 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import sqlite3
 from typing import Any
 
 KEYBIND_COMBO = "ctrl-alt-shift-t"
-KEYBIND_ACTION = ["agent::NewExternalAgentThread", {"agent": "zed-threads"}]
+KEYBIND_ACTION = "agent::NewTerminalThread"
+LEGACY_KEYBIND_ACTION = ["agent::NewExternalAgentThread", {"agent": "zed-threads"}]
+LEGACY_AGENT_NAMES = ("zed-threads", "zed-exec", "acp-probe")
+
+
+def terminal_init_command_for(launcher_path: str) -> str:
+    return f'eval "$({shlex.quote(launcher_path)} terminal-init)"'
 
 
 def strip_jsonc(text: str) -> str:
@@ -101,6 +108,22 @@ def load_jsonc(path: pathlib.Path) -> Any:
     return json.loads(strip_jsonc(raw))
 
 
+def _strip_legacy_agent_servers(data: dict[str, Any]) -> bool:
+    changed = False
+    agent_servers = data.get("agent_servers")
+    if isinstance(agent_servers, dict):
+        for key in list(agent_servers):
+            val = agent_servers.get(key)
+            if key in LEGACY_AGENT_NAMES or (
+                isinstance(val, dict) and str(val.get("command", "")).endswith("zed-threads-launch")
+            ):
+                agent_servers.pop(key, None)
+                changed = True
+        if not agent_servers:
+            data.pop("agent_servers", None)
+    return changed
+
+
 def merge_zed_settings(
     path: pathlib.Path,
     launcher_path: str,
@@ -114,23 +137,13 @@ def merge_zed_settings(
         if not bak.exists():
             bak.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
 
-    agent_servers = data.setdefault("agent_servers", {})
-    if not isinstance(agent_servers, dict):
-        agent_servers = {}
-        data["agent_servers"] = agent_servers
+    _strip_legacy_agent_servers(data)
 
-    for key in list(agent_servers):
-        if key == "zed-threads":
-            continue
-        val = agent_servers.get(key)
-        if isinstance(val, dict) and str(val.get("command", "")).endswith("zed-threads-launch"):
-            agent_servers.pop(key, None)
-
-    agent_servers["zed-threads"] = {
-        "type": "custom",
-        "command": launcher_path,
-        "args": ["acp"],
-    }
+    agent = data.setdefault("agent", {})
+    if not isinstance(agent, dict):
+        agent = {}
+        data["agent"] = agent
+    agent["terminal_init_command"] = terminal_init_command_for(launcher_path)
 
     context_servers = data.setdefault("context_servers", {})
     if not isinstance(context_servers, dict):
@@ -143,9 +156,7 @@ def merge_zed_settings(
     }
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return data
 
 
@@ -156,18 +167,14 @@ def unmerge_zed_settings(path: pathlib.Path) -> bool:
     if not isinstance(raw, dict):
         return False
     data = raw
-    changed = False
-    agent_servers = data.get("agent_servers")
-    if isinstance(agent_servers, dict):
-        for key in list(agent_servers):
-            val = agent_servers.get(key)
-            if key == "zed-threads" or (
-                isinstance(val, dict) and str(val.get("command", "")).endswith("zed-threads-launch")
-            ):
-                agent_servers.pop(key, None)
-                changed = True
-        if not agent_servers:
-            data.pop("agent_servers", None)
+    changed = _strip_legacy_agent_servers(data)
+
+    agent = data.get("agent")
+    if isinstance(agent, dict) and "zed-threads-launch" in str(agent.get("terminal_init_command", "")):
+        agent.pop("terminal_init_command", None)
+        if not agent:
+            data.pop("agent", None)
+        changed = True
 
     context_servers = data.get("context_servers")
     if isinstance(context_servers, dict) and "zed-threads" in context_servers:
@@ -177,25 +184,33 @@ def unmerge_zed_settings(path: pathlib.Path) -> bool:
         changed = True
 
     if changed:
-        tmp = path.with_name(f".{path.name}.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return changed
 
 
 def merge_zed_keymap(path: pathlib.Path) -> list[dict[str, Any]]:
     raw = load_jsonc(path) if path.exists() else []
     entries: list[dict[str, Any]] = list(raw) if isinstance(raw, list) else []
+    changed = False
+    already_bound = False
     for item in entries:
         bindings = item.get("bindings") if isinstance(item, dict) else None
-        if isinstance(bindings, dict) and KEYBIND_ACTION in bindings.values():
-            return entries
+        if not isinstance(bindings, dict):
+            continue
+        if bindings.get(KEYBIND_COMBO) == LEGACY_KEYBIND_ACTION:
+            bindings[KEYBIND_COMBO] = KEYBIND_ACTION
+            changed = True
+            already_bound = True
+        elif KEYBIND_ACTION in bindings.values():
+            already_bound = True
 
-    entries.append({"bindings": {KEYBIND_COMBO: KEYBIND_ACTION}})
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    if not already_bound:
+        entries.append({"bindings": {KEYBIND_COMBO: KEYBIND_ACTION}})
+        changed = True
+
+    if changed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
     return entries
 
 
@@ -210,7 +225,7 @@ def unmerge_zed_keymap(path: pathlib.Path) -> bool:
     for item in raw:
         if isinstance(item, dict) and isinstance(item.get("bindings"), dict):
             bindings = dict(item["bindings"])
-            if bindings.get(KEYBIND_COMBO) == KEYBIND_ACTION:
+            if bindings.get(KEYBIND_COMBO) in (KEYBIND_ACTION, LEGACY_KEYBIND_ACTION):
                 bindings.pop(KEYBIND_COMBO, None)
                 changed = True
                 if not bindings and len(item) == 1:
@@ -220,9 +235,7 @@ def unmerge_zed_keymap(path: pathlib.Path) -> bool:
         new_entries.append(item)
 
     if changed:
-        tmp = path.with_name(f".{path.name}.tmp")
-        tmp.write_text(json.dumps(new_entries, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        path.write_text(json.dumps(new_entries, indent=2) + "\n", encoding="utf-8")
     return changed
 
 
@@ -252,11 +265,19 @@ def read_zed_open_workspaces(zed_data_dir: pathlib.Path) -> list[str]:
     return dirs
 
 
-def configure_zed_selected_agent(zed_data_dir: pathlib.Path, *, zed_running: bool) -> list[str]:
-    """Inspect/update Zed's persisted selected_agent so zed://agent opens zed-threads."""
-    aliases: list[str] = []
-    seen_aliases: set[str] = set()
-    target_agent = {"custom": {"name": "zed-threads"}}
+def _custom_agent_name(obj: Any) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    custom = obj.get("custom")
+    if not isinstance(custom, dict):
+        return ""
+    return str(custom.get("name") or "").strip()
+
+
+def configure_zed_terminal_threads(zed_data_dir: pathlib.Path, *, zed_running: bool) -> dict[str, int]:
+    """Ensure Zed prefers Terminal Threads and prune stale zed-threads ACP sidebar rows."""
+    stale_deleted = 0
+    placeholders = ",".join("?" for _ in LEGACY_AGENT_NAMES)
 
     for db_path in sorted(zed_data_dir.glob("db/*/db.sqlite")):
         if not db_path.exists():
@@ -267,7 +288,23 @@ def configure_zed_selected_agent(zed_data_dir: pathlib.Path, *, zed_running: boo
                 r[0]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-            if "scoped_kv_store" in tables:
+            if "sidebar_threads" in tables:
+                st_cols = {r[1] for r in conn.execute("PRAGMA table_info(sidebar_threads)").fetchall()}
+                if "agent_id" in st_cols:
+                    if zed_running:
+                        cnt = conn.execute(
+                            f"SELECT COUNT(*) FROM sidebar_threads WHERE agent_id IN ({placeholders})",
+                            LEGACY_AGENT_NAMES,
+                        ).fetchone()[0]
+                        stale_deleted += int(cnt)
+                    else:
+                        cur = conn.execute(
+                            f"DELETE FROM sidebar_threads WHERE agent_id IN ({placeholders})",
+                            LEGACY_AGENT_NAMES,
+                        )
+                        stale_deleted += max(int(cur.rowcount), 0)
+
+            if not zed_running and "scoped_kv_store" in tables:
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(scoped_kv_store)").fetchall()]
                 ns_col = "namespace" if "namespace" in cols else cols[0]
                 key_col = "key" if "key" in cols else cols[1]
@@ -282,53 +319,37 @@ def configure_zed_selected_agent(zed_data_dir: pathlib.Path, *, zed_running: boo
                         continue
                     if not isinstance(parsed, dict):
                         continue
-                    custom = (parsed.get("selected_agent") or {}).get("custom")
-                    if isinstance(custom, dict):
-                        name = str(custom.get("name") or "").strip()
-                        if name and name != "zed-threads" and name not in seen_aliases:
-                            seen_aliases.add(name)
-                            aliases.append(name)
-                    if not zed_running:
-                        parsed["selected_agent"] = target_agent
-                        parsed["last_created_entry_kind"] = "Thread"
-                        last_active = parsed.get("last_active_thread")
-                        if isinstance(last_active, dict) and last_active.get("agent_type") != target_agent:
-                            parsed["last_active_thread"] = None
-                            parsed["new_draft_thread_id"] = None
-                        conn.execute(
-                            f"UPDATE scoped_kv_store SET {val_col} = ? WHERE {ns_col} = 'agent_panel' AND {key_col} = ?",
-                            (json.dumps(parsed, separators=(",", ":")), row_key),
-                        )
+                    parsed["last_created_entry_kind"] = "Terminal"
+                    if _custom_agent_name(parsed.get("selected_agent")) in LEGACY_AGENT_NAMES:
+                        parsed["selected_agent"] = None
+                    last_active = parsed.get("last_active_thread")
+                    if isinstance(last_active, dict) and _custom_agent_name(last_active.get("agent_type")) in LEGACY_AGENT_NAMES:
+                        parsed["last_active_thread"] = None
+                        parsed["new_draft_thread_id"] = None
+                    conn.execute(
+                        f"UPDATE scoped_kv_store SET {val_col} = ? WHERE {ns_col} = 'agent_panel' AND {key_col} = ?",
+                        (json.dumps(parsed, separators=(",", ":")), row_key),
+                    )
 
-            if "kv_store" in tables:
+            if not zed_running and "kv_store" in tables:
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv_store(key, value) VALUES (?, ?)",
+                    ("agent_panel__last_created_entry_kind", '{"entry_kind":"Terminal"}'),
+                )
                 row = conn.execute(
                     "SELECT value FROM kv_store WHERE key = 'agent_panel__last_used_external_agent'"
                 ).fetchone()
                 if row:
                     try:
                         parsed = json.loads(row[0])
-                        name = str((((parsed or {}).get("agent") or {}).get("custom") or {}).get("name") or "").strip()
-                        if name and name != "zed-threads" and name not in seen_aliases:
-                            seen_aliases.add(name)
-                            aliases.append(name)
+                        if _custom_agent_name((parsed or {}).get("agent")) in LEGACY_AGENT_NAMES:
+                            conn.execute("DELETE FROM kv_store WHERE key = 'agent_panel__last_used_external_agent'")
                     except Exception:
                         pass
-                if not zed_running:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kv_store(key, value) VALUES (?, ?)",
-                        (
-                            "agent_panel__last_used_external_agent",
-                            '{"agent":{"custom":{"name":"zed-threads"}}}',
-                        ),
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kv_store(key, value) VALUES (?, ?)",
-                        ("agent_panel__last_created_entry_kind", '{"entry_kind":"Thread"}'),
-                    )
 
             if not zed_running:
                 conn.commit()
         finally:
             conn.close()
 
-    return aliases
+    return {"stale_sidebar_deleted": stale_deleted}

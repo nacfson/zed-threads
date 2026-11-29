@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import itertools
 import json
 import os
 import pathlib
+import pty
 import subprocess
 import sys
 import tempfile
@@ -44,255 +44,151 @@ class ProtocolE2ETests(unittest.TestCase):
 
     def _stop_daemon(self, state_dir: str) -> None:
         subprocess.run(
-            [LAUNCH, "daemon", "--stop"],
+            [LAUNCH, "--state-dir", state_dir, "daemon", "--stop"],
             env=self._cli_env(state_dir),
             capture_output=True,
             check=False,
         )
 
-    def test_acp_multi_session_terminal_and_agent_streaming(self) -> None:
+    def test_terminal_thread_agy_and_shell_lifecycle_and_live_close(self) -> None:
         with _short_state_dir() as state_dir:
-            trigger_file = pathlib.Path(state_dir) / "zed-urls.log"
-            fake_zed = pathlib.Path(state_dir) / "fake-zed"
-            fake_zed.write_text(
-                f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {trigger_file}\n",
-                encoding="utf-8",
-            )
-            fake_zed.chmod(0o755)
-
-            mock_acp_agent = pathlib.Path(state_dir) / "mock_acp.py"
-            mock_acp_agent.write_text(
-                """import json, sys
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    msg = json.loads(raw)
-    m, rid = msg.get("method"), msg.get("id")
-    if m == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
-    elif m == "session/new":
-        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "mock_s1"}}), flush=True)
-    elif m == "session/prompt":
-        sid = msg["params"]["sessionId"]
-        txt = msg["params"]["prompt"][0]["text"]
-        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Running view_file", "kind": "read", "status": "completed"}}}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ECHO:{txt}"}}}}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+            mock_agy = pathlib.Path(state_dir) / "mock-agy"
+            mock_agy.write_text(
+                """#!/usr/bin/env python3
+import sys
+print("Antigravity CLI v1.5.20", flush=True)
+if len(sys.argv) >= 3 and sys.argv[1] == "-i":
+    print(f"AGY_INIT:{sys.argv[2]}", flush=True)
+for line in sys.stdin:
+    txt = line.strip()
+    if txt:
+        print(f"AGY_REPLY:{txt}", flush=True)
 """,
                 encoding="utf-8",
             )
+            mock_agy.chmod(0o755)
 
-            env = self._cli_env(state_dir, {"ZED_REAL_BIN": str(fake_zed)})
-            # Stop any old daemon and restart daemon with ZED_REAL_BIN in environment.
-            self._stop_daemon(state_dir)
-            self.assertEqual(self._run_cli(state_dir, "ls", env_extra={"ZED_REAL_BIN": str(fake_zed)}).returncode, 0)
-
-            proc = subprocess.Popen(
-                [LAUNCH, "acp"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-                text=True,
-                bufsize=1,
+            pty_pid_file = pathlib.Path(state_dir) / "pty_attach.pid"
+            trigger_script = pathlib.Path(state_dir) / "sim-zed-terminal.py"
+            trigger_script.write_text(
+                f"""#!/usr/bin/env python3
+import os, pty, select, subprocess, sys, time
+cmd = f'eval "$({LAUNCH} --state-dir {state_dir} terminal-init)"'
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    ["/bin/sh", "-c", cmd],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave)
+with open({str(pty_pid_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{proc.pid}}\\n")
+out = bytearray()
+deadline = time.monotonic() + 20.0
+while proc.poll() is None and time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if master in r:
+        try:
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            out.extend(chunk)
+        except OSError:
+            break
+rc = proc.wait(timeout=5)
+os.close(master)
+with open({str(pathlib.Path(state_dir) / 'pty_exit.log')!r}, "a", encoding="utf-8") as fh:
+    fh.write(f"rc={{rc}}\\n")
+""",
+                encoding="utf-8",
             )
-            assert proc.stdin is not None and proc.stdout is not None
-            seen_methods: list[str] = []
-            updates_by_session: dict[str, list[dict]] = {}
-            terms: dict[str, dict] = {}
-            session_ids: dict[int, str] = {}
-            wlock = threading.Lock()
-            req_ids = itertools.count(1)
-            session_events: dict[int, threading.Event] = {}
-            release_ev = threading.Event()
+            trigger_script.chmod(0o755)
 
-            def send_acp(obj: dict) -> None:
-                with wlock:
-                    proc.stdin.write(json.dumps(obj) + "\n")
-                    proc.stdin.flush()
-
-            def request_new_session() -> str:
-                rid = next(req_ids)
-                ev = threading.Event()
-                session_events[rid] = ev
-                send_acp(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "method": "session/new",
-                        "params": {"cwd": str(REPO_ROOT), "mcpServers": []},
-                    }
-                )
-                self.assertTrue(ev.wait(5.0), "timed out waiting for session/new")
-                return session_ids[rid]
-
-            def reader() -> None:
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    msg = json.loads(raw)
-                    rid = msg.get("id")
-                    method = msg.get("method")
-                    if method is None:
-                        if rid in session_events:
-                            session_ids[rid] = (msg.get("result") or {}).get("sessionId", "")
-                            session_events[rid].set()
-                        continue
-                    seen_methods.append(method)
-                    params = msg.get("params") or {}
-                    if method == "session/update":
-                        sid = params.get("sessionId", "")
-                        updates_by_session.setdefault(sid, []).append(params.get("update") or {})
-                    elif method == "terminal/create":
-                        tid = f"zed_term_{len(terms) + 1}"
-                        p = subprocess.Popen(
-                            [params["command"], *(params.get("args") or [])],
-                            cwd=params.get("cwd") or state_dir,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                            text=True,
-                        )
-                        terms[tid] = {"proc": p}
-                        send_acp({"jsonrpc": "2.0", "id": rid, "result": {"terminalId": tid}})
-                    elif method == "terminal/output":
-                        t = terms[params["terminalId"]]
-                        p = t["proc"]
-                        out_text = t.setdefault("out", "")
-                        if p.poll() is not None and "read_done" not in t:
-                            out_text += p.stdout.read()
-                            t["out"] = out_text
-                            t["read_done"] = True
-                        res: dict = {"output": out_text, "truncated": False}
-                        if p.poll() is not None:
-                            res["exitStatus"] = {"exitCode": p.returncode}
-                        send_acp({"jsonrpc": "2.0", "id": rid, "result": res})
-                    elif method == "terminal/wait_for_exit":
-                        p = terms[params["terminalId"]]["proc"]
-                        code = p.wait()
-                        send_acp({"jsonrpc": "2.0", "id": rid, "result": {"exitCode": code}})
-                    elif method == "terminal/kill":
-                        p = terms[params["terminalId"]]["proc"]
-                        if p.poll() is None:
-                            p.kill()
-                            p.wait()
-                        if p.stdout:
-                            p.stdout.close()
-                        send_acp({"jsonrpc": "2.0", "id": rid, "result": {}})
-                    elif method == "terminal/release":
-                        t_entry = terms.pop(params["terminalId"], None)
-                        if t_entry and t_entry["proc"].stdout:
-                            t_entry["proc"].stdout.close()
-                        release_ev.set()
-                        send_acp({"jsonrpc": "2.0", "id": rid, "result": {}})
-
-            threading.Thread(target=reader, daemon=True).start()
-
-            def watch_triggers() -> None:
-                seen_lines = 0
-                while not stop_watch.is_set():
-                    if trigger_file.exists():
-                        lines = trigger_file.read_text(encoding="utf-8").splitlines()
-                        while seen_lines < len(lines):
-                            if "zed://agent" in lines[seen_lines]:
-                                request_new_session()
-                            seen_lines += 1
-                    time.sleep(0.05)
-
-            stop_watch = threading.Event()
-            threading.Thread(target=watch_triggers, daemon=True).start()
+            env_extra = {
+                "ZED_THREADS_AGY_BIN": str(mock_agy),
+                "ZED_THREADS_TRIGGER_CMD": f"{sys.executable} {trigger_script}",
+            }
+            self._stop_daemon(state_dir)
+            self.assertEqual(self._run_cli(state_dir, "ls", env_extra=env_extra).returncode, 0)
 
             try:
-                init_id = next(req_ids)
-                session_events[init_id] = threading.Event()
-                send_acp(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": init_id,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": 1,
-                            "clientCapabilities": {"terminal": True},
-                            "clientInfo": {"name": "fake-zed", "version": "1.30.2"},
-                        },
-                    }
+                # 1. Manual terminal-init when nothing is queued must be a harmless no-op ":".
+                noop = subprocess.run(
+                    [LAUNCH, "--state-dir", state_dir, "terminal-init"],
+                    env=self._cli_env(state_dir, env_extra),
+                    capture_output=True,
+                    text=True,
+                    check=True,
                 )
-                self.assertTrue(session_events[init_id].wait(5.0))
+                self.assertEqual(noop.stdout.strip(), ":")
 
-                # 1. Shell thread created with --open and no prompt, then driven with send.
+                # 2. Default backend uses agy, attaches a simulated Zed Terminal Thread, and runs -i prompt.
                 c1 = self._run_cli(
+                    state_dir,
+                    "create",
+                    "-t",
+                    "agy-main",
+                    "--open",
+                    "--wait",
+                    "-p",
+                    "HELLO_AGY",
+                    env_extra={**env_extra, "ZED_THREADS_NO_OPEN": "0"},
+                )
+                self.assertEqual(c1.returncode, 0, c1.stderr)
+                tid1 = c1.stdout.strip()
+                st1 = json.loads(self._run_cli(state_dir, "status", tid1, "--json").stdout)
+                self.assertEqual(st1["backend"], "agy")
+                self.assertTrue(st1["ui_bound"])
+
+                s1 = self._run_cli(state_dir, "send", tid1, "SECOND_AGY_TURN")
+                self.assertEqual(s1.returncode, 0, s1.stderr)
+                logs1 = self._run_cli(state_dir, "logs", tid1, "-n", "100").stdout
+                self.assertIn("Antigravity CLI v1.5.20", logs1)
+                self.assertIn("AGY_INIT:HELLO_AGY", logs1)
+                self.assertIn("AGY_REPLY:SECOND_AGY_TURN", logs1)
+
+                # 3. Shell backend runs stateful shell commands in its own tmux session.
+                c2 = self._run_cli(
                     state_dir,
                     "create",
                     "-b",
                     "shell",
                     "-t",
-                    "live-shell",
-                    "--open",
-                    env_extra={"ZED_REAL_BIN": str(fake_zed), "ZED_THREADS_NO_OPEN": "0"},
-                )
-                self.assertEqual(c1.returncode, 0, c1.stderr)
-                tid1 = c1.stdout.strip()
-                st1 = json.loads(self._run_cli(state_dir, "status", tid1, "--json").stdout)
-                self.assertTrue(st1["ui_bound"])
-
-                s1 = self._run_cli(state_dir, "send", tid1, "echo ACP_TERM_OK")
-                self.assertEqual(s1.returncode, 0, s1.stderr)
-                self.assertIn("ACP_TERM_OK", s1.stdout)
-                st1_after = json.loads(self._run_cli(state_dir, "status", tid1, "--json").stdout)
-                self.assertEqual(len(st1_after["zed_terminal_ids"]), 1)
-
-                # 2. Second concurrent thread using acp backend streams tool_call + agent_message_chunk.
-                c2 = self._run_cli(
-                    state_dir,
-                    "create",
-                    "-b",
-                    "acp",
-                    "-t",
-                    "live-acp",
-                    "--acp-cmd",
-                    f"{sys.executable} {mock_acp_agent}",
+                    "shell-worker",
                     "--open",
                     "--wait",
                     "-p",
-                    "HELLO_AGENT",
-                    env_extra={"ZED_REAL_BIN": str(fake_zed), "ZED_THREADS_NO_OPEN": "0"},
+                    "echo SHELL_INIT_OK",
+                    env_extra={**env_extra, "ZED_THREADS_NO_OPEN": "0"},
                 )
                 self.assertEqual(c2.returncode, 0, c2.stderr)
                 tid2 = c2.stdout.strip()
-                self.assertNotEqual(tid1, tid2)
-                time.sleep(0.1)
+                st2 = json.loads(self._run_cli(state_dir, "status", tid2, "--json").stdout)
+                self.assertEqual(st2["backend"], "shell")
+                self.assertTrue(st2["ui_bound"])
 
-                u1 = updates_by_session.get(tid1, [])
-                u2 = updates_by_session.get(tid2, [])
-                self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and tid1 in u.get("title", "") for u in u1))
-                self.assertTrue(any(u.get("sessionUpdate") == "tool_call" for u in u1))
-                self.assertTrue(any(u.get("sessionUpdate") == "user_message_chunk" for u in u2))
-                self.assertTrue(any(u.get("sessionUpdate") == "tool_call" and u.get("title") == "Running view_file" for u in u2))
-                self.assertTrue(any(u.get("sessionUpdate") == "agent_message_chunk" and "ECHO:HELLO_AGENT" in (u.get("content") or {}).get("text", "") for u in u2))
+                s2 = self._run_cli(state_dir, "send", tid2, "MYVAR=42; echo VALUE=$MYVAR")
+                self.assertEqual(s2.returncode, 0, s2.stderr)
+                self.assertIn("VALUE=42", s2.stdout)
+                s2b = self._run_cli(state_dir, "send", tid2, "echo STILL=$MYVAR")
+                self.assertEqual(s2b.returncode, 0, s2b.stderr)
+                self.assertIn("STILL=42", s2b.stdout)
 
-                # 3. Headless thread opened later replays prior transcript into a newly claimed session.
-                c3 = self._run_cli(state_dir, "create", "-b", "shell", "-t", "headless-later", "--wait", "-p", "echo REPLAY_ME")
-                tid3 = c3.stdout.strip()
-                opened = self._run_cli(state_dir, "open", tid3, env_extra={"ZED_REAL_BIN": str(fake_zed)})
-                self.assertEqual(opened.returncode, 0, opened.stderr)
-                time.sleep(0.1)
-                u3 = updates_by_session.get(tid3, [])
-                self.assertTrue(any("REPLAY_ME" in (u.get("content") or {}).get("text", "") for u in u3))
-
-                deleted = self._run_cli(state_dir, "delete", tid1, tid2, tid3)
-                self.assertEqual(deleted.returncode, 0, deleted.stderr)
-                self.assertTrue(release_ev.wait(5.0))
-                self.assertIn("terminal/kill", seen_methods)
-                self.assertIn("terminal/release", seen_methods)
+                # 4. Deleting threads kills tmux sessions so Zed Terminal Thread PTYs exit cleanly.
+                d = self._run_cli(state_dir, "delete", tid1, tid2)
+                self.assertEqual(d.returncode, 0, d.stderr)
+                exit_log = pathlib.Path(state_dir) / "pty_exit.log"
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if exit_log.exists() and len(exit_log.read_text(encoding="utf-8").splitlines()) >= 2:
+                        break
+                    time.sleep(0.05)
+                lines = exit_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(lines, ["rc=0", "rc=0"])
             finally:
-                stop_watch.set()
-                proc.terminate()
-                proc.wait(timeout=5)
-                for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                    if pipe:
-                        pipe.close()
                 self._stop_daemon(state_dir)
 
     def test_mcp_stdio_full_lifecycle(self) -> None:
@@ -382,7 +278,7 @@ for raw in sys.stdin:
                 self.assertEqual(parent.returncode, 0, parent.stderr)
                 parent_id = parent.stdout.strip()
 
-                parent_logs = self._run_cli(state_dir, "logs", parent_id).stdout
+                parent_logs = self._run_cli(state_dir, "logs", parent_id, "-n", "200").stdout
                 self.assertIn("NESTED_OK_99", parent_logs)
                 self.assertIn(f'"parent_thread_id": "{parent_id}"', parent_logs)
 
@@ -396,6 +292,7 @@ for raw in sys.stdin:
                 deleted = self._run_cli(state_dir, "delete", parent_id)
                 self.assertEqual(deleted.returncode, 0, deleted.stderr)
 
+                time.sleep(0.2)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(sleeper_pid, 0)
 

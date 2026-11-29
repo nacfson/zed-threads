@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -13,12 +12,15 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from zed_threads.cli import find_real_zed_command
 from zed_threads.jsonc import (
-    configure_zed_selected_agent,
+    KEYBIND_ACTION,
+    KEYBIND_COMBO,
+    LEGACY_KEYBIND_ACTION,
+    configure_zed_terminal_threads,
     merge_zed_keymap,
     merge_zed_settings,
     strip_jsonc,
+    terminal_init_command_for,
     unmerge_zed_keymap,
     unmerge_zed_settings,
 )
@@ -69,6 +71,11 @@ class UnitTests(unittest.TestCase):
       "command": "/home/user/bin/agy-acp",
       "args": [],
     },
+    "zed-threads": {
+      "type": "custom",
+      "command": "/opt/zed-threads/bin/zed-threads-launch",
+      "args": ["acp"],
+    },
     "zed-exec": {
       "type": "custom",
       "command": "/opt/zed-threads/bin/zed-threads-launch",
@@ -82,33 +89,33 @@ class UnitTests(unittest.TestCase):
             parsed = json.loads(strip_jsonc(cfg.read_text(encoding="utf-8")))
             self.assertTrue(parsed["vim_mode"])
 
-            merged = merge_zed_settings(
-                cfg,
-                "/opt/zed-threads/bin/zed-threads-launch",
-            )
+            launcher = "/opt/zed-threads/bin/zed-threads-launch"
+            merged = merge_zed_settings(cfg, launcher)
             self.assertTrue(merged["vim_mode"])
             self.assertIn("antigravity", merged["agent_servers"])
+            self.assertNotIn("zed-threads", merged["agent_servers"])
             self.assertNotIn("zed-exec", merged["agent_servers"])
-            self.assertEqual(merged["agent_servers"]["zed-threads"]["args"], ["acp"])
+            self.assertEqual(merged["agent"]["terminal_init_command"], terminal_init_command_for(launcher))
             self.assertEqual(
                 merged["context_servers"]["zed-threads"]["settings"]["launcher_path"],
-                "/opt/zed-threads/bin/zed-threads-launch",
+                launcher,
             )
             self.assertTrue(cfg.with_name("settings.json.bak-zed-threads").exists())
 
             keymap = pathlib.Path(tmp) / "keymap.json"
-            merge_zed_keymap(keymap)
-            self.assertEqual(len(json.loads(keymap.read_text(encoding="utf-8"))), 1)
+            keymap.write_text(json.dumps([{"bindings": {KEYBIND_COMBO: LEGACY_KEYBIND_ACTION}}]), encoding="utf-8")
+            updated_keymap = merge_zed_keymap(keymap)
+            self.assertEqual(updated_keymap[0]["bindings"][KEYBIND_COMBO], KEYBIND_ACTION)
             self.assertTrue(unmerge_zed_keymap(keymap))
             self.assertEqual(json.loads(keymap.read_text(encoding="utf-8")), [])
 
             self.assertTrue(unmerge_zed_settings(cfg))
             after = json.loads(cfg.read_text(encoding="utf-8"))
-            self.assertNotIn("zed-threads", after["agent_servers"])
+            self.assertNotIn("agent", after)
             self.assertNotIn("context_servers", after)
             self.assertIn("antigravity", after["agent_servers"])
 
-    def test_configure_selected_agent_reads_and_updates_sqlite(self) -> None:
+    def test_configure_terminal_threads_cleans_stale_acp_rows_and_sets_terminal(self) -> None:
         with tempfile.TemporaryDirectory(prefix="zt-sel-") as tmp:
             data_dir = pathlib.Path(tmp) / "zed"
             (data_dir / "db" / "0-stable").mkdir(parents=True)
@@ -119,22 +126,34 @@ class UnitTests(unittest.TestCase):
                 "CREATE TABLE scoped_kv_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))"
             )
             conn.execute(
-                "INSERT INTO kv_store VALUES ('agent_panel__last_used_external_agent', '{\"agent\":{\"custom\":{\"name\":\"zed-exec\"}}}')"
+                "CREATE TABLE sidebar_threads (thread_id BLOB PRIMARY KEY, session_id TEXT, agent_id TEXT, title TEXT)"
+            )
+            conn.execute("INSERT INTO sidebar_threads VALUES (X'01', 't1', 'zed-threads', '[deleted] old')")
+            conn.execute("INSERT INTO sidebar_threads VALUES (X'02', 't2', 'zed-exec', 'old2')")
+            conn.execute("INSERT INTO sidebar_threads VALUES (X'03', 't3', 'native', 'keep')")
+            conn.execute(
+                "INSERT INTO kv_store VALUES ('agent_panel__last_used_external_agent', '{\"agent\":{\"custom\":{\"name\":\"zed-threads\"}}}')"
             )
             conn.execute(
-                "INSERT INTO scoped_kv_store VALUES ('agent_panel', '2', '{\"selected_agent\":{\"custom\":{\"name\":\"zed-exec\"}},\"last_created_entry_kind\":\"Terminal\",\"last_active_thread\":{\"session_id\":\"s1\",\"agent_type\":{\"custom\":{\"name\":\"zed-exec\"}}},\"new_draft_thread_id\":\"d1\"}')"
+                "INSERT INTO scoped_kv_store VALUES ('agent_panel', '2', '{\"selected_agent\":{\"custom\":{\"name\":\"zed-threads\"}},\"last_created_entry_kind\":\"Thread\",\"last_active_thread\":{\"session_id\":\"s1\",\"agent_type\":{\"custom\":{\"name\":\"zed-threads\"}}},\"new_draft_thread_id\":\"d1\"}')"
             )
             conn.commit()
             conn.close()
 
-            aliases = configure_zed_selected_agent(data_dir, zed_running=True)
-            self.assertEqual(aliases, ["zed-exec"])
+            ro_stats = configure_zed_terminal_threads(data_dir, zed_running=True)
+            self.assertEqual(ro_stats["stale_sidebar_deleted"], 2)
 
-            configure_zed_selected_agent(data_dir, zed_running=False)
+            rw_stats = configure_zed_terminal_threads(data_dir, zed_running=False)
+            self.assertEqual(rw_stats["stale_sidebar_deleted"], 2)
+
             conn = sqlite3.connect(db_path)
-            kv_val = json.loads(
+            remaining = conn.execute("SELECT session_id FROM sidebar_threads").fetchall()
+            kv_last_agent = conn.execute(
+                "SELECT value FROM kv_store WHERE key = 'agent_panel__last_used_external_agent'"
+            ).fetchone()
+            kv_kind = json.loads(
                 conn.execute(
-                    "SELECT value FROM kv_store WHERE key = 'agent_panel__last_used_external_agent'"
+                    "SELECT value FROM kv_store WHERE key = 'agent_panel__last_created_entry_kind'"
                 ).fetchone()[0]
             )
             scoped_val = json.loads(
@@ -143,9 +162,11 @@ class UnitTests(unittest.TestCase):
                 ).fetchone()[0]
             )
             conn.close()
-            self.assertEqual(kv_val["agent"]["custom"]["name"], "zed-threads")
-            self.assertEqual(scoped_val["selected_agent"]["custom"]["name"], "zed-threads")
-            self.assertEqual(scoped_val["last_created_entry_kind"], "Thread")
+            self.assertEqual(remaining, [("t3",)])
+            self.assertIsNone(kv_last_agent)
+            self.assertEqual(kv_kind["entry_kind"], "Terminal")
+            self.assertIsNone(scoped_val["selected_agent"])
+            self.assertEqual(scoped_val["last_created_entry_kind"], "Terminal")
             self.assertIsNone(scoped_val["last_active_thread"])
             self.assertIsNone(scoped_val["new_draft_thread_id"])
 
@@ -178,10 +199,16 @@ class UnitTests(unittest.TestCase):
             db_path = data_dir / "db" / "0-stable" / "db.sqlite"
             conn = sqlite3.connect(db_path)
             conn.execute(
-                "CREATE TABLE sidebar_threads (thread_id BLOB PRIMARY KEY, session_id TEXT, archived INTEGER DEFAULT 0)"
+                "CREATE TABLE sidebar_threads (thread_id BLOB PRIMARY KEY, session_id TEXT, agent_id TEXT, archived INTEGER DEFAULT 0)"
             )
-            conn.execute("INSERT INTO sidebar_threads VALUES (X'01', 'keep-s', 0)")
-            conn.execute("INSERT INTO sidebar_threads VALUES (X'02', 'arch-s', 1)")
+            conn.execute("INSERT INTO sidebar_threads VALUES (X'01', 'keep-s', 'native', 0)")
+            conn.execute("INSERT INTO sidebar_threads VALUES (X'02', 'arch-s', 'native', 1)")
+            conn.execute("INSERT INTO sidebar_threads VALUES (X'03', 'legacy-s', 'zed-threads', 0)")
+            conn.execute(
+                "CREATE TABLE sidebar_terminal_threads (terminal_id TEXT PRIMARY KEY, title TEXT)"
+            )
+            conn.execute("INSERT INTO sidebar_terminal_threads VALUES ('term-1', 'one')")
+            conn.execute("INSERT INTO sidebar_terminal_threads VALUES ('term-keep', 'keep')")
             conn.commit()
             conn.close()
 
@@ -197,9 +224,9 @@ class UnitTests(unittest.TestCase):
             tconn.commit()
             tconn.close()
 
-            # Dry run always works; real write raises when running guard trips.
-            dry = prune_zed_databases(zed_data_dirs=[data_dir], thread_ids=["p1"], dry_run=True)
+            dry = prune_zed_databases(zed_data_dirs=[data_dir], thread_ids=["p1", "term-1"], dry_run=True)
             self.assertEqual(dry.matched_thread_ids, ["c1", "p1"])
+            self.assertEqual(dry.sidebar_terminal_threads_deleted, 1)
 
             import zed_threads.prune as prune_mod
 
@@ -213,21 +240,22 @@ class UnitTests(unittest.TestCase):
 
             res = prune_zed_databases(
                 zed_data_dirs=[data_dir],
-                thread_ids=["p1", "arch-s"],
+                thread_ids=["p1", "arch-s", "legacy-s", "term-1"],
                 dry_run=False,
                 check_running=False,
             )
-            self.assertEqual(res.sidebar_threads_deleted, 1)
+            self.assertEqual(res.sidebar_threads_deleted, 2)
+            self.assertEqual(res.sidebar_terminal_threads_deleted, 1)
             self.assertEqual(res.threads_db_deleted, 2)
 
             conn = sqlite3.connect(db_path)
             self.assertEqual(conn.execute("SELECT session_id FROM sidebar_threads").fetchall(), [("keep-s",)])
+            self.assertEqual(
+                conn.execute("SELECT terminal_id FROM sidebar_terminal_threads").fetchall(),
+                [("term-keep",)],
+            )
             conn.close()
 
             tconn = sqlite3.connect(threads_db)
             self.assertEqual(tconn.execute("SELECT id FROM threads").fetchall(), [("k1",)])
             tconn.close()
-
-
-if __name__ == "__main__":
-    unittest.main()
