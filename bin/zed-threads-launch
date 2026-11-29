@@ -1,0 +1,15 @@
+#!/bin/sh
+# zed-threads-shim: run zed-threads on the host OS even when invoked inside Flatpak Zed.
+set -eu
+
+if [ -f /.flatpak-info ] && [ -z "${ZED_THREADS_ON_HOST:-}" ] && command -v flatpak-spawn >/dev/null 2>&1; then
+  exec flatpak-spawn --host --env=ZED_THREADS_ON_HOST=1 "$0" "$@"
+fi
+
+RESOLVED=$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$BIN_DIR/.." && pwd)
+
+export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+export ZED_THREADS_HOME="${ZED_THREADS_HOME:-$ROOT_DIR}"
+exec python3 -m zed_threads.cli "$@"
