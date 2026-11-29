@@ -1,0 +1,7 @@
+/target/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.DS_Store
+!/extension.wasm

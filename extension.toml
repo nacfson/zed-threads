@@ -1,0 +1,17 @@
+id = "zed-threads"
+name = "Zed Threads"
+version = "0.1.0"
+schema_version = 1
+description = "Create, inspect, message, and delete Zed agent thread sessions from terminal commands and MCP tools."
+repository = "https://github.com/nacfson/zed-threads"
+authors = ["nacfson"]
+
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+[context_servers.zed-threads]
+
+[slash_commands.threads]
+description = "List, create, message, or delete managed Zed agent threads"
+requires_argument = false
