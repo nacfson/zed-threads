@@ -6,6 +6,7 @@ PREFIX="${ZED_THREADS_HOME:-$HOME/.local/share/zed-threads}"
 BIN_DIR="${ZED_THREADS_BIN_DIR:-$HOME/.local/bin}"
 EXPLICIT_CONFIG_DIR=""
 EXPLICIT_DATA_DIR=""
+NO_RESTART_ZED=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,6 +25,10 @@ while [ $# -gt 0 ]; do
     --zed-data-dir)
       EXPLICIT_DATA_DIR="$2"
       shift 2
+      ;;
+    --no-restart-zed)
+      NO_RESTART_ZED=1
+      shift
       ;;
     *)
       echo "Unknown argument: $1" >&2
@@ -90,6 +95,29 @@ else
   fi
 fi
 
+RESTART_ZED=0
+WORKSPACES=()
+if [ "$NO_RESTART_ZED" -eq 0 ] && pgrep -x zed-editor >/dev/null 2>&1; then
+  for d in "${DATA_DIRS[@]}"; do
+    while IFS= read -r ws; do
+      [ -n "$ws" ] && WORKSPACES+=("$ws")
+    done < <(PYTHONPATH="$PREFIX" python3 - "$d" <<'PY'
+import pathlib, sys
+from zed_threads.jsonc import read_zed_open_workspaces
+for p in read_zed_open_workspaces(pathlib.Path(sys.argv[1])):
+    print(p)
+PY
+)
+  done
+  "$PREFIX/bin/zed-thread" daemon --stop >/dev/null 2>&1 || true
+  pkill -TERM -x zed-editor || true
+  for _ in $(seq 30); do
+    pgrep -x zed-editor >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  RESTART_ZED=1
+fi
+
 MANIFEST_JSON=$(cat <<'JSON'
 {
   "manifest": {
@@ -149,17 +177,40 @@ tmp = idx_path.with_name(".index.json.tmp")
 tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 tmp.replace(idx_path)
 PY
+
+  PYTHONPATH="$PREFIX" python3 - "$d" <<'PY'
+import pathlib, sys
+from zed_threads.jsonc import configure_zed_selected_agent
+from zed_threads.prune import is_zed_running
+configure_zed_selected_agent(pathlib.Path(sys.argv[1]), zed_running=is_zed_running())
+PY
 done
 
 LAUNCHER="$PREFIX/bin/zed-threads-launch"
 for c in "${CONFIG_DIRS[@]}"; do
   mkdir -p "$c"
-  PYTHONPATH="$PREFIX" python3 - "$c/settings.json" "$LAUNCHER" <<'PY'
+  PYTHONPATH="$PREFIX" python3 - "$c/settings.json" "$c/keymap.json" "$LAUNCHER" <<'PY'
 import pathlib, sys
-from zed_threads.jsonc import merge_zed_settings
-merge_zed_settings(pathlib.Path(sys.argv[1]), sys.argv[2])
+from zed_threads.jsonc import merge_zed_keymap, merge_zed_settings
+merge_zed_settings(pathlib.Path(sys.argv[1]), sys.argv[3])
+merge_zed_keymap(pathlib.Path(sys.argv[2]))
 PY
 done
+
+if [ "$RESTART_ZED" -eq 1 ]; then
+  if [ ${#WORKSPACES[@]} -gt 0 ]; then
+    nohup "$PREFIX/bin/zed" "${WORKSPACES[@]}" >/dev/null 2>&1 &
+  else
+    nohup "$PREFIX/bin/zed" >/dev/null 2>&1 &
+  fi
+  for _ in $(seq 40); do
+    if pgrep -x zed-editor >/dev/null 2>&1; then
+      sleep 3
+      break
+    fi
+    sleep 0.2
+  done
+fi
 
 echo "Installed zed-threads to $PREFIX"
 echo "CLI shims linked in $BIN_DIR"

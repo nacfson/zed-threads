@@ -143,11 +143,13 @@ class AcpSubprocessSession:
         cwd: str,
         env: dict[str, str],
         on_output: Callable[[str], None],
+        on_tool: Callable[[str], None] | None = None,
     ) -> None:
         self.cmd = cmd
         self.cwd = cwd
         self.env = env
         self.on_output = on_output
+        self.on_tool = on_tool
         self._proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -182,6 +184,14 @@ class AcpSubprocessSession:
 
     def alive(self) -> bool:
         return self._proc.poll() is None and not self._closed
+
+    def set_callbacks(
+        self,
+        on_output: Callable[[str], None],
+        on_tool: Callable[[str], None] | None = None,
+    ) -> None:
+        self.on_output = on_output
+        self.on_tool = on_tool
 
     def _send(self, payload: dict[str, Any]) -> None:
         if self._proc.stdin is None:
@@ -270,7 +280,10 @@ class AcpSubprocessSession:
                 self.on_output(text)
         elif kind == "tool_call":
             title = upd.get("title", "")
-            self.on_output(f"\n[tool] {title}\n")
+            if self.on_tool:
+                self.on_tool(title)
+            else:
+                self.on_output(f"\n[tool] {title}\n")
 
     def _handle_inbound(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
@@ -383,12 +396,11 @@ class AcpSubprocessSession:
     def prompt(self, text: str, timeout: float = 300.0) -> int:
         if not self.session_id:
             raise RuntimeError("ACP session not initialized")
-        res = self._request(
+        self._request(
             "session/prompt",
             {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
             timeout=timeout,
         )
-        _ = res
         self.on_output("\n")
         return 0
 
@@ -431,6 +443,43 @@ CLI_SPECS: dict[str, CliCommandSpec] = {
 }
 
 
+def _send_sink_chunk(sink: AcpSink | None, kind: str, text: str) -> None:
+    if sink is None or not text:
+        return
+    try:
+        sink.notify(
+            "session/update",
+            {
+                "update": {
+                    "sessionUpdate": kind,
+                    "content": {"type": "text", "text": text},
+                }
+            },
+        )
+    except Exception:
+        pass
+
+
+def _send_sink_tool(sink: AcpSink | None, call_id: str, title: str, status: str = "completed") -> None:
+    if sink is None:
+        return
+    try:
+        sink.notify(
+            "session/update",
+            {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "title": title,
+                    "kind": "other",
+                    "status": status,
+                }
+            },
+        )
+    except Exception:
+        pass
+
+
 class BackendManager:
     def __init__(self, registry: ThreadRegistry, bin_dir: pathlib.Path, state_dir: pathlib.Path) -> None:
         self.registry = registry
@@ -447,6 +496,7 @@ class BackendManager:
         prompt: str,
         *,
         sink_getter: Callable[[str], AcpSink | None],
+        from_zed_composer: bool = False,
         on_done: Callable[[ThreadRecord, str], None] | None = None,
     ) -> threading.Event:
         done_ev = threading.Event()
@@ -459,29 +509,46 @@ class BackendManager:
                 done_ev.set()
                 return
             turn_chunks: list[str] = []
+            sink = sink_getter(thread_id)
 
-            def emit(text: str) -> None:
+            self.registry.append_event(thread_id, {"type": "user", "text": prompt})
+            if sink is not None and not from_zed_composer:
+                _send_sink_chunk(sink, "user_message_chunk", prompt)
+
+            def emit_text(text: str, *, mirror_to_sink: bool = True) -> None:
                 if not text:
                     return
                 turn_chunks.append(text)
                 self.registry.append_log(thread_id, text)
+                self.registry.append_event(thread_id, {"type": "agent", "text": text})
+                if mirror_to_sink:
+                    active_sink = sink_getter(thread_id)
+                    _send_sink_chunk(active_sink, "agent_message_chunk", text)
+
+            def emit_tool(title: str) -> None:
+                line = f"\n[tool] {title}\n"
+                turn_chunks.append(line)
+                self.registry.append_log(thread_id, line)
+                self.registry.append_event(thread_id, {"type": "tool", "title": title})
+                active_sink = sink_getter(thread_id)
+                _send_sink_tool(active_sink, f"tool_{uuid.uuid4().hex[:8]}", title)
 
             self.registry.update(thread_id, state=ThreadState.RUNNING.value)
             exit_code = 0
             new_state = ThreadState.IDLE.value
             try:
                 if rec.backend == BackendKind.SHELL.value:
-                    exit_code = self._run_shell(rec, prompt, emit, sink_getter)
+                    exit_code = self._run_shell(rec, prompt, emit_text, sink_getter)
                 elif rec.backend in (BackendKind.AGY.value, BackendKind.ACP.value):
-                    exit_code = self._run_acp(rec, prompt, emit)
+                    exit_code = self._run_acp(rec, prompt, emit_text, emit_tool)
                 elif rec.backend in CLI_SPECS:
-                    exit_code = self._run_cli_spec(rec, CLI_SPECS[rec.backend], prompt, emit)
+                    exit_code = self._run_cli_spec(rec, CLI_SPECS[rec.backend], prompt, emit_text)
                 else:
                     raise RuntimeError(f"Unsupported backend: {rec.backend}")
                 if exit_code != 0:
                     new_state = ThreadState.FAILED.value
             except Exception as exc:
-                emit(f"[error] {exc}\n")
+                emit_text(f"[error] {exc}\n")
                 exit_code = 1
                 new_state = ThreadState.FAILED.value
             finally:
@@ -526,16 +593,16 @@ class BackendManager:
         self,
         rec: ThreadRecord,
         prompt: str,
-        emit: Callable[[str], None],
+        emit_text: Callable[..., None],
         sink_getter: Callable[[str], AcpSink | None],
     ) -> int:
         env = child_env(rec, self.bin_dir, self.state_dir)
-        sink = sink_getter(rec.cwd)
+        sink = sink_getter(rec.thread_id)
         if sink is not None and sink.supports_terminal:
             try:
-                return self._run_shell_via_zed_sink(rec, prompt, env, emit, sink)
+                return self._run_shell_via_zed_sink(rec, prompt, env, emit_text, sink)
             except Exception as exc:
-                emit(f"[acp-terminal fallback] {exc}\n")
+                emit_text(f"[acp-terminal fallback] {exc}\n")
 
         proc = subprocess.Popen(
             ["/bin/bash", "-c", prompt],
@@ -552,7 +619,7 @@ class BackendManager:
         self.registry.update(rec.thread_id, pid=proc.pid, pgid=proc.pid)
         assert proc.stdout is not None
         for line in proc.stdout:
-            emit(line)
+            emit_text(line)
         return proc.wait()
 
     def _run_shell_via_zed_sink(
@@ -560,7 +627,7 @@ class BackendManager:
         rec: ThreadRecord,
         prompt: str,
         env: dict[str, str],
-        emit: Callable[[str], None],
+        emit_text: Callable[..., None],
         sink: AcpSink,
     ) -> int:
         acp_env = [
@@ -608,7 +675,7 @@ class BackendManager:
             out = sink.request("terminal/output", {"terminalId": term_id}, timeout=20.0)
             full_text = out.get("output") or ""
             if len(full_text) > last_len:
-                emit(full_text[last_len:])
+                emit_text(full_text[last_len:], mirror_to_sink=False)
                 last_len = len(full_text)
             exit_status = out.get("exitStatus")
             if exit_status is not None:
@@ -620,7 +687,7 @@ class BackendManager:
         final_out = sink.request("terminal/output", {"terminalId": term_id}, timeout=20.0)
         full_text = final_out.get("output") or ""
         if len(full_text) > last_len:
-            emit(full_text[last_len:])
+            emit_text(full_text[last_len:], mirror_to_sink=False)
 
         sink.notify(
             "session/update",
@@ -634,7 +701,13 @@ class BackendManager:
         )
         return exit_code
 
-    def _run_acp(self, rec: ThreadRecord, prompt: str, emit: Callable[[str], None]) -> int:
+    def _run_acp(
+        self,
+        rec: ThreadRecord,
+        prompt: str,
+        emit_text: Callable[..., None],
+        emit_tool: Callable[[str], None],
+    ) -> int:
         with self._lock:
             session = self._acp_sessions.get(rec.thread_id)
         if session is None or not session.alive():
@@ -646,7 +719,7 @@ class BackendManager:
                     raise RuntimeError("acp backend requires --acp-cmd or ZED_THREADS_ACP_CMD")
                 cmd = shlex.split(raw_cmd)
             env = child_env(rec, self.bin_dir, self.state_dir)
-            session = AcpSubprocessSession(cmd, rec.cwd, env, emit)
+            session = AcpSubprocessSession(cmd, rec.cwd, env, emit_text, emit_tool)
             with self._lock:
                 self._acp_sessions[rec.thread_id] = session
             self.registry.update(
@@ -655,6 +728,8 @@ class BackendManager:
                 pgid=session.pgid,
                 backend_session_id=session.session_id,
             )
+        else:
+            session.set_callbacks(emit_text, emit_tool)
         return session.prompt(prompt)
 
     def _run_cli_spec(
@@ -662,7 +737,7 @@ class BackendManager:
         rec: ThreadRecord,
         spec: CliCommandSpec,
         prompt: str,
-        emit: Callable[[str], None],
+        emit_text: Callable[..., None],
     ) -> int:
         binary = shutil.which(spec.binary)
         if not binary:
@@ -688,7 +763,7 @@ class BackendManager:
         self.registry.update(rec.thread_id, pid=proc.pid, pgid=proc.pid)
         assert proc.stdout is not None
         for line in proc.stdout:
-            emit(line)
+            emit_text(line)
         return proc.wait()
 
     def stop_thread(self, rec: ThreadRecord, sink_getter: Callable[[str], AcpSink | None]) -> None:
@@ -706,8 +781,8 @@ class BackendManager:
         elif rec.pid:
             kill_process_group(rec.pid, rec.pgid)
 
-        sink = sink_getter(rec.cwd)
-        if sink is not None and rec.zed_terminal_ids:
+        sink = sink_getter(rec.thread_id)
+        if sink is not None:
             for term_id in rec.zed_terminal_ids:
                 try:
                     sink.request("terminal/kill", {"terminalId": term_id}, timeout=5.0)
@@ -730,3 +805,16 @@ class BackendManager:
                     )
                 except Exception:
                     pass
+            try:
+                sink.notify(
+                    "session/update",
+                    {
+                        "update": {
+                            "sessionUpdate": "session_info_update",
+                            "title": f"[deleted] {rec.title}",
+                        }
+                    },
+                )
+            except Exception:
+                pass
+            _send_sink_chunk(sink, "agent_message_chunk", "\n[Thread deleted]\n")

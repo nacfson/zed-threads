@@ -48,8 +48,7 @@ def resolve_home_dir() -> pathlib.Path:
     env_home = os.environ.get("ZED_THREADS_HOME", "").strip()
     if env_home:
         return pathlib.Path(env_home).expanduser()
-    repo_root = pathlib.Path(__file__).resolve().parent.parent
-    return repo_root
+    return pathlib.Path(__file__).resolve().parent.parent
 
 
 def resolve_bin_dir() -> pathlib.Path:
@@ -77,6 +76,7 @@ class ThreadRecord:
     backend_session_id: str | None = None
     parent_thread_id: str | None = None
     zed_terminal_ids: list[str] = field(default_factory=list)
+    ui_bound: bool = False
     acp_cmd: str | None = None
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
@@ -98,6 +98,7 @@ class ThreadRecord:
             backend_session_id=data.get("backend_session_id"),
             parent_thread_id=data.get("parent_thread_id"),
             zed_terminal_ids=list(data.get("zed_terminal_ids") or []),
+            ui_bound=bool(data.get("ui_bound", False)),
             acp_cmd=data.get("acp_cmd"),
             created_at=data.get("created_at") or utc_now(),
             updated_at=data.get("updated_at") or utc_now(),
@@ -124,12 +125,16 @@ class ThreadRegistry:
     def log_path(self, thread_id: str) -> pathlib.Path:
         return self.threads_dir / f"{thread_id}.log"
 
+    def events_path(self, thread_id: str) -> pathlib.Path:
+        return self.threads_dir / f"{thread_id}.events.jsonl"
+
     def _load_existing(self) -> None:
         for path in sorted(self.threads_dir.glob("thr_*.json")):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 rec = ThreadRecord.from_dict(raw)
-                # Processes from a previous hub lifetime are no longer supervised here.
+                # Hub restart drops live ACP bridges and dead child processes.
+                rec.ui_bound = False
                 if rec.state in (ThreadState.STARTING.value, ThreadState.RUNNING.value, ThreadState.STOPPING.value):
                     if rec.pid and not _pid_alive(rec.pid):
                         rec.state = ThreadState.STOPPED.value
@@ -235,7 +240,7 @@ class ThreadRegistry:
                 if tid in self._records:
                     self._records.pop(tid, None)
                     removed.append(tid)
-                for path in (self._meta_path(tid), self.log_path(tid)):
+                for path in (self._meta_path(tid), self.log_path(tid), self.events_path(tid)):
                     try:
                         path.unlink()
                     except FileNotFoundError:
@@ -258,6 +263,26 @@ class ThreadRegistry:
             return content
         lines = content.splitlines(keepends=True)
         return "".join(lines[-tail:])
+
+    def append_event(self, thread_id: str, event: dict) -> None:
+        with self._lock:
+            with self.events_path(thread_id).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+    def read_events(self, thread_id: str) -> list[dict]:
+        path = self.events_path(thread_id)
+        if not path.exists():
+            return []
+        events: list[dict] = []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                continue
+        return events
 
 
 def _pid_alive(pid: int) -> bool:

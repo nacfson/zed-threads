@@ -8,6 +8,7 @@ from typing import Any
 
 from .hub import rpc_call
 from .model import resolve_state_dir
+from .prune import is_zed_running
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -25,6 +26,7 @@ TOOLS: list[dict[str, Any]] = [
                 "cwd": {"type": "string", "description": "Working directory for the thread."},
                 "title": {"type": "string", "description": "Human-readable title."},
                 "wait": {"type": "boolean", "default": False},
+                "open": {"type": "boolean", "default": True},
             },
         },
     },
@@ -124,6 +126,7 @@ class McpStdioServer:
     def _call_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         parent = os.environ.get("ZED_THREAD_ID") or None
         if name == "thread_create":
+            open_ui = bool(args.get("open", True)) and os.environ.get("ZED_THREADS_NO_OPEN") != "1" and is_zed_running()
             res = rpc_call(
                 {
                     "op": "create",
@@ -133,6 +136,7 @@ class McpStdioServer:
                     "prompt": args.get("prompt"),
                     "parent_thread_id": parent,
                     "wait": bool(args.get("wait", False)),
+                    "open_ui": open_ui,
                 },
                 state_dir=self.state_dir,
             )

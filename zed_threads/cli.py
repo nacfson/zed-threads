@@ -4,8 +4,6 @@ import argparse
 import json
 import os
 import pathlib
-import shutil
-import subprocess
 import sys
 import urllib.parse
 from typing import Any
@@ -13,57 +11,8 @@ from typing import Any
 from .hub import AcpBridgeServer, ThreadHubDaemon, ping_daemon, rpc_call
 from .mcp_server import McpStdioServer
 from .model import BackendKind, resolve_bin_dir, resolve_state_dir
-from .prune import prune_zed_databases
-
-SHIM_MARKER = "zed-threads-shim"
-
-
-def _is_our_shim(path: pathlib.Path) -> bool:
-    try:
-        real = path.resolve()
-        if real.name in ("zed", "zed-thread", "zed-threads-launch"):
-            head = real.read_bytes()[:512]
-            if SHIM_MARKER.encode("ascii") in head:
-                return True
-    except OSError:
-        pass
-    return False
-
-
-def find_real_zed_command() -> list[str]:
-    override = os.environ.get("ZED_REAL_BIN", "").strip()
-    if override and os.access(override, os.X_OK):
-        return [override]
-
-    for name in ("zed", "zeditor"):
-        for directory in os.environ.get("PATH", "").split(os.pathsep):
-            if not directory:
-                continue
-            cand = pathlib.Path(directory) / name
-            if cand.is_file() and os.access(cand, os.X_OK) and not _is_our_shim(cand):
-                return [str(cand)]
-
-    well_known = [
-        pathlib.Path.home() / ".local" / "zed.app" / "bin" / "zed",
-        pathlib.Path("/usr/bin/zeditor"),
-        pathlib.Path("/usr/local/bin/zed"),
-        pathlib.Path("/Applications/Zed.app/Contents/MacOS/cli"),
-    ]
-    for cand in well_known:
-        if cand.is_file() and os.access(cand, os.X_OK) and not _is_our_shim(cand):
-            return [str(cand)]
-
-    if shutil.which("flatpak"):
-        probe = subprocess.run(
-            ["flatpak", "info", "dev.zed.Zed"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if probe.returncode == 0:
-            return ["flatpak", "run", "--command=/app/bin/zed", "dev.zed.Zed"]
-
-    raise FileNotFoundError("Could not locate a real Zed binary or Flatpak dev.zed.Zed installation")
+from .prune import is_zed_running, prune_zed_databases
+from .zed_bin import find_real_zed_command
 
 
 def _print_json(data: Any) -> None:
@@ -74,6 +23,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
     sdir = resolve_state_dir(args.state_dir)
     cwd = os.path.abspath(args.cwd or os.environ.get("ZED_THREADS_WORKTREE") or os.getcwd())
     parent = os.environ.get("ZED_THREAD_ID") or None
+    no_open = bool(args.no_open) or os.environ.get("ZED_THREADS_NO_OPEN") == "1"
+    open_ui = (not no_open) and (bool(args.open) or is_zed_running())
     res = rpc_call(
         {
             "op": "create",
@@ -84,6 +35,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             "parent_thread_id": parent,
             "acp_cmd": args.acp_cmd,
             "wait": bool(args.wait),
+            "open_ui": open_ui,
         },
         state_dir=sdir,
     )
@@ -92,13 +44,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return 1
 
     thread = res["thread"]
-    if args.open:
-        uri = "zed://agent"
-        if args.prompt:
-            uri = f"zed://agent?prompt={urllib.parse.quote(args.prompt)}"
-        real_zed = find_real_zed_command()
-        subprocess.run(real_zed + [uri], check=False)
-
     if args.json:
         _print_json(res)
     elif args.print_output and res.get("output"):
@@ -119,7 +64,10 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     rows = res.get("threads") or []
     for row in rows:
         parent = row.get("parent_thread_id") or "-"
-        print(f"{row['thread_id']}\t{row['backend']}\t{row['state']}\t{parent}\t{row['cwd']}\t{row['title']}")
+        ui_flag = "ui" if row.get("ui_bound") else "-"
+        print(
+            f"{row['thread_id']}\t{row['backend']}\t{row['state']}\t{ui_flag}\t{parent}\t{row['cwd']}\t{row['title']}"
+        )
     return 0
 
 
@@ -173,21 +121,26 @@ def _cmd_status(args: argparse.Namespace) -> int:
         _print_json(res["thread"])
     else:
         t = res["thread"]
-        print(f"{t['thread_id']}  backend={t['backend']}  state={t['state']}  pid={t.get('pid')}  cwd={t['cwd']}")
+        print(
+            f"{t['thread_id']}  backend={t['backend']}  state={t['state']}  "
+            f"ui_bound={t.get('ui_bound')}  pid={t.get('pid')}  cwd={t['cwd']}"
+        )
     return 0
 
 
 def _cmd_open(args: argparse.Namespace) -> int:
+    if args.thread_id:
+        sdir = resolve_state_dir(args.state_dir)
+        res = rpc_call({"op": "open_ui", "thread_id": args.thread_id}, state_dir=sdir)
+        if not res.get("ok"):
+            print(res.get("error") or "open failed", file=sys.stderr)
+            return 1
+        print(res["thread"]["thread_id"])
+        return 0
     real_zed = find_real_zed_command()
     uri = "zed://agent"
     if args.prompt:
         uri = f"zed://agent?prompt={urllib.parse.quote(args.prompt)}"
-    elif args.thread_id:
-        sdir = resolve_state_dir(args.state_dir)
-        res = rpc_call({"op": "get", "thread_id": args.thread_id}, state_dir=sdir)
-        if res.get("ok"):
-            title = (res["thread"].get("title") or args.thread_id).strip()
-            uri = f"zed://agent?prompt={urllib.parse.quote(f'Attach to thread {args.thread_id}: {title}')}"
     os.execvp(real_zed[0], real_zed + [uri])
     return 0
 
@@ -279,6 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--wait", action="store_true")
     p_create.add_argument("-o", "--print-output", action="store_true")
     p_create.add_argument("--open", action="store_true")
+    p_create.add_argument("--no-open", action="store_true")
     p_create.add_argument("--json", action="store_true")
     p_create.set_defaults(func=_cmd_create)
 
@@ -306,7 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=_cmd_status)
 
-    p_open = sub.add_parser("open", help="Open Zed Agent Panel for a prompt or thread.")
+    p_open = sub.add_parser("open", help="Open Zed Agent Panel for a prompt or existing thread.")
     p_open.add_argument("thread_id", nargs="?", default=None)
     p_open.add_argument("-p", "--prompt", default=None)
     p_open.set_defaults(func=_cmd_open)

@@ -76,11 +76,12 @@ else
 fi
 
 for c in "${CONFIG_DIRS[@]}"; do
-  if [ -f "$c/settings.json" ] && [ -d "$PREFIX/zed_threads" ]; then
-    PYTHONPATH="$PREFIX" python3 - "$c/settings.json" <<'PY'
+  if [ -d "$PREFIX/zed_threads" ]; then
+    PYTHONPATH="$PREFIX" python3 - "$c/settings.json" "$c/keymap.json" <<'PY'
 import pathlib, sys
-from zed_threads.jsonc import unmerge_zed_settings
+from zed_threads.jsonc import unmerge_zed_keymap, unmerge_zed_settings
 unmerge_zed_settings(pathlib.Path(sys.argv[1]))
+unmerge_zed_keymap(pathlib.Path(sys.argv[2]))
 PY
   fi
 done

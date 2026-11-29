@@ -33,7 +33,8 @@ chmod 700 "$WORK/runtime"
   --prefix "$PREFIX" \
   --bin-dir "$BIN_DIR" \
   --zed-config-dir "$CFG_DIR" \
-  --zed-data-dir "$DATA_DIR" >/dev/null
+  --zed-data-dir "$DATA_DIR" \
+  --no-restart-zed >/dev/null
 
 test -f "$DATA_DIR/extensions/installed/zed-threads/extension.wasm"
 test -f "$DATA_DIR/extensions/installed/zed-threads/extension.toml"
