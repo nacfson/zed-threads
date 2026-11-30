@@ -28,6 +28,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
     parent = os.environ.get("ZED_THREAD_ID") or None
     no_open = bool(args.no_open) or os.environ.get("ZED_THREADS_NO_OPEN") == "1"
     open_ui = (not no_open) and (bool(args.open) or is_zed_running())
+    if getattr(args, "open_now", False):
+        focus_policy = "now"
+    elif getattr(args, "defer_ui", False):
+        focus_policy = "defer"
+    else:
+        focus_policy = os.environ.get("ZED_THREADS_FOCUS_POLICY", "defer").strip().lower() or "defer"
+    defer_ui = open_ui and focus_policy != "now"
     backend = args.backend or default_backend_name()
     res = rpc_call(
         {
@@ -40,6 +47,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             "acp_cmd": args.acp_cmd,
             "wait": bool(args.wait),
             "open_ui": open_ui,
+            "defer_ui": defer_ui,
         },
         state_dir=sdir,
     )
@@ -56,6 +64,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
             sys.stdout.write("\n")
     else:
         print(thread["thread_id"])
+    if thread.get("defer_ui"):
+        print(
+            "deferred: the Zed Terminal Thread opens when Zed is next focused and idle "
+            f"(force now with: zed thread open {thread['thread_id']})",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -68,7 +82,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     rows = res.get("threads") or []
     for row in rows:
         parent = row.get("parent_thread_id") or "-"
-        ui_flag = "ui" if row.get("ui_bound") else "-"
+        ui_flag = "ui" if row.get("ui_bound") else ("defer" if row.get("defer_ui") else "-")
         print(
             f"{row['thread_id']}\t{row['backend']}\t{row['state']}\t{ui_flag}\t{parent}\t{row['cwd']}\t{row['title']}"
         )
@@ -133,6 +147,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_open(args: argparse.Namespace) -> int:
+    if args.thread_id and getattr(args, "defer", False):
+        sdir = resolve_state_dir(args.state_dir)
+        res = rpc_call({"op": "defer_ui", "thread_id": args.thread_id}, state_dir=sdir)
+        if not res.get("ok"):
+            print(res.get("error") or "defer failed", file=sys.stderr)
+            return 1
+        print(res["thread"]["thread_id"])
+        return 0
     if args.thread_id:
         sdir = resolve_state_dir(args.state_dir)
         res = rpc_call({"op": "open_ui", "thread_id": args.thread_id}, state_dir=sdir)
@@ -280,6 +302,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("-o", "--print-output", action="store_true")
     p_create.add_argument("--open", action="store_true")
     p_create.add_argument("--no-open", action="store_true")
+    p_create.add_argument(
+        "--defer",
+        dest="defer_ui",
+        action="store_true",
+        help="Bind the Zed Terminal Thread later, when Zed is focused (default; never steals focus).",
+    )
+    p_create.add_argument(
+        "--now",
+        dest="open_now",
+        action="store_true",
+        help="Open the Terminal Thread immediately, focusing Zed if needed.",
+    )
     p_create.add_argument("--json", action="store_true")
     p_create.set_defaults(func=_cmd_create)
 
@@ -310,6 +344,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_open = sub.add_parser("open", help="Open Zed Terminal Thread for an existing thread.")
     p_open.add_argument("thread_id", nargs="?", default=None)
     p_open.add_argument("-p", "--prompt", default=None)
+    p_open.add_argument(
+        "--defer",
+        action="store_true",
+        help="Only queue the bind; the pane appears when Zed is next focused and idle.",
+    )
     p_open.set_defaults(func=_cmd_open)
 
     p_init = sub.add_parser("terminal-init", help="Internal hook called by Zed terminal_init_command.")

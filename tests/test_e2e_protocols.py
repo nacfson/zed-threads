@@ -135,7 +135,11 @@ with open({str(pathlib.Path(state_dir) / 'pty_exit.log')!r}, "a", encoding="utf-
                     "--wait",
                     "-p",
                     "HELLO_AGY",
-                    env_extra={**env_extra, "ZED_THREADS_NO_OPEN": "0"},
+                    env_extra={
+                        **env_extra,
+                        "ZED_THREADS_NO_OPEN": "0",
+                        "ZED_THREADS_FOCUS_POLICY": "now",
+                    },
                 )
                 self.assertEqual(c1.returncode, 0, c1.stderr)
                 tid1 = c1.stdout.strip()
@@ -162,7 +166,11 @@ with open({str(pathlib.Path(state_dir) / 'pty_exit.log')!r}, "a", encoding="utf-
                     "--wait",
                     "-p",
                     "echo SHELL_INIT_OK",
-                    env_extra={**env_extra, "ZED_THREADS_NO_OPEN": "0"},
+                    env_extra={
+                        **env_extra,
+                        "ZED_THREADS_NO_OPEN": "0",
+                        "ZED_THREADS_FOCUS_POLICY": "now",
+                    },
                 )
                 self.assertEqual(c2.returncode, 0, c2.stderr)
                 tid2 = c2.stdout.strip()
@@ -177,8 +185,32 @@ with open({str(pathlib.Path(state_dir) / 'pty_exit.log')!r}, "a", encoding="utf-
                 self.assertEqual(s2b.returncode, 0, s2b.stderr)
                 self.assertIn("STILL=42", s2b.stdout)
 
+                # 3b. Default create defers the UI bind: session runs, no pane, no trigger fired.
+                c3 = self._run_cli(
+                    state_dir,
+                    "create",
+                    "-b",
+                    "shell",
+                    "-t",
+                    "deferred-worker",
+                    "--open",
+                    "--wait",
+                    "-p",
+                    "echo DEFERRED_OK",
+                    env_extra={**env_extra, "ZED_THREADS_NO_OPEN": "0"},
+                )
+                self.assertEqual(c3.returncode, 0, c3.stderr)
+                tid3 = c3.stdout.strip()
+                self.assertIn("deferred", c3.stderr.lower())
+                st3 = json.loads(self._run_cli(state_dir, "status", tid3, "--json").stdout)
+                self.assertFalse(st3["ui_bound"])
+                self.assertTrue(st3["defer_ui"])
+                self.assertIn("DEFERRED_OK", self._run_cli(state_dir, "logs", tid3).stdout)
+                ls3 = self._run_cli(state_dir, "ls").stdout
+                self.assertIn("defer", ls3)
+
                 # 4. Deleting threads kills tmux sessions so Zed Terminal Thread PTYs exit cleanly.
-                d = self._run_cli(state_dir, "delete", tid1, tid2)
+                d = self._run_cli(state_dir, "delete", tid1, tid2, tid3)
                 self.assertEqual(d.returncode, 0, d.stderr)
                 exit_log = pathlib.Path(state_dir) / "pty_exit.log"
                 deadline = time.monotonic() + 5.0
@@ -187,7 +219,7 @@ with open({str(pathlib.Path(state_dir) / 'pty_exit.log')!r}, "a", encoding="utf-
                         break
                     time.sleep(0.05)
                 lines = exit_log.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(lines, ["rc=0", "rc=0"])
+                self.assertEqual(lines[:2], ["rc=0", "rc=0"])
             finally:
                 self._stop_daemon(state_dir)
 

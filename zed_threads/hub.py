@@ -18,10 +18,17 @@ from .model import (
     BackendKind,
     ThreadRecord,
     ThreadRegistry,
+    ThreadState,
     resolve_bin_dir,
     resolve_state_dir,
 )
-from .zed_bin import UInputShortcutSender, trigger_zed_new_terminal_thread
+from .zed_bin import (
+    UInputShortcutSender,
+    desktop_idle_ms,
+    focused_app_state,
+    screen_is_locked,
+    trigger_zed_new_terminal_thread,
+)
 
 
 def socket_path(state_dir: pathlib.Path) -> pathlib.Path:
@@ -51,6 +58,8 @@ class ThreadHubDaemon:
         self._pending_lock = threading.RLock()
         self._pending_terminals: collections.deque[tuple[str, float]] = collections.deque()
         self._attach_events: dict[str, threading.Event] = {}
+        self._defer_attempts: dict[str, int] = {}
+        self._defer_next_try: dict[str, float] = {}
         self._srv: socket.socket | None = None
         self._stop_event = threading.Event()
 
@@ -79,9 +88,17 @@ class ThreadHubDaemon:
                 (tid, exp) for (tid, exp) in self._pending_terminals if tid != thread_id
             )
 
-    def _open_in_zed_terminal_thread(self, thread_id: str, timeout: float = 4.0) -> bool:
+    def _open_in_zed_terminal_thread(
+        self,
+        thread_id: str,
+        timeout: float = 4.0,
+        *,
+        assume_focused: bool = False,
+    ) -> bool:
         ev = self._enqueue_pending_terminal(thread_id, ttl_s=max(timeout + 6.0, 10.0))
-        if not trigger_zed_new_terminal_thread(self._shortcut, settle_s=0.18):
+        if not trigger_zed_new_terminal_thread(
+            self._shortcut, settle_s=0.18, assume_focused=assume_focused
+        ):
             self._remove_pending_terminal(thread_id)
             return False
         if ev.wait(min(1.6, timeout)):
@@ -93,7 +110,9 @@ class ThreadHubDaemon:
             self._remove_pending_terminal(thread_id)
             return False
 
-        trigger_zed_new_terminal_thread(self._shortcut, settle_s=0.30)
+        trigger_zed_new_terminal_thread(
+            self._shortcut, settle_s=0.30, assume_focused=assume_focused
+        )
         if ev.wait(max(0.6, timeout - 1.6)):
             return True
         self._remove_pending_terminal(thread_id)
@@ -118,7 +137,7 @@ class ThreadHubDaemon:
             self._pending_terminals = collections.deque(kept)
             if chosen is None:
                 return {"ok": True, "claimed": False}
-            self.registry.update(chosen, ui_bound=True)
+            self.registry.update(chosen, ui_bound=True, defer_ui=False)
             ev = self._attach_events.get(chosen)
             if ev is not None:
                 ev.set()
@@ -135,12 +154,86 @@ class ThreadHubDaemon:
         rec = self.registry.get(thread_id)
         if rec is None:
             return {"ok": False, "error": f"thread not found: {thread_id}"}
-        updated = self.registry.update(thread_id, ui_bound=True)
+        updated = self.registry.update(thread_id, ui_bound=True, defer_ui=False)
         with self._pending_lock:
             ev = self._attach_events.get(thread_id)
             if ev is not None:
                 ev.set()
         return {"ok": True, "thread": updated.to_dict()}
+
+    def _deferred_candidates(self) -> list[ThreadRecord]:
+        try:
+            rows = self.registry.list()
+        except Exception:
+            return []
+        return [
+            rec
+            for rec in rows
+            if rec.defer_ui
+            and not rec.ui_bound
+            and rec.backend != BackendKind.ACP.value
+            and rec.state not in (ThreadState.STOPPED.value, ThreadState.FAILED.value)
+        ]
+
+    def _defer_bind_loop(self, interval: float = 1.0) -> None:
+        """Bind deferred threads only while Zed is focused and the user is idle.
+
+        This is the whole point of deferred binding: no Super+N, no FocusApp, so
+        the desktop never jumps to Zed just because a thread was created.
+        """
+        if os.environ.get("ZED_THREADS_BIND_WATCH", "1") in ("0", "false", "no"):
+            return
+        idle_floor_ms = 800
+        try:
+            idle_floor_ms = int(os.environ.get("ZED_THREADS_BIND_IDLE_MS", "800") or 800)
+        except ValueError:
+            pass
+        while not self._stop_event.is_set():
+            if self._stop_event.wait(interval):
+                break
+            try:
+                self.defer_bind_once(idle_floor_ms=idle_floor_ms)
+            except Exception as exc:
+                print(f"[zed-threads] deferred bind loop error: {exc}", file=sys.stderr, flush=True)
+                self._stop_event.wait(2.0)
+
+    def defer_bind_once(self, idle_floor_ms: int = 800) -> str:
+        """One watcher step. Returns "bound", "wait", or "skip" (no candidate/ready thread)."""
+        candidates = self._deferred_candidates()
+        if not candidates:
+            return "skip"
+        now = time.monotonic()
+        rec = next(
+            (row for row in candidates if self._defer_next_try.get(row.thread_id, 0.0) <= now),
+            None,
+        )
+        if rec is None:
+            return "skip"
+        if focused_app_state() != "zed":
+            return "skip"
+        if screen_is_locked():
+            return "skip"
+        idle = desktop_idle_ms()
+        if idle is not None and idle < idle_floor_ms:
+            return "skip"
+        attempts = self._defer_attempts.get(rec.thread_id, 0)
+        ok = False
+        try:
+            ok = self._open_in_zed_terminal_thread(rec.thread_id, timeout=3.0, assume_focused=True)
+        except Exception as exc:
+            print(f"[zed-threads] deferred bind error {rec.thread_id}: {exc}", file=sys.stderr, flush=True)
+        if ok:
+            self._defer_attempts.pop(rec.thread_id, None)
+            self._defer_next_try.pop(rec.thread_id, None)
+            try:
+                self.registry.update(rec.thread_id, ui_bound=True, defer_ui=False)
+            except KeyError:
+                pass
+            print(f"[zed-threads] bound deferred thread {rec.thread_id}", file=sys.stderr, flush=True)
+            return "bound"
+        self._defer_attempts[rec.thread_id] = attempts + 1
+        self._defer_next_try[rec.thread_id] = now + min(3.0 * (attempts + 1), 30.0)
+        return "wait"
 
     def _handle_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
@@ -168,6 +261,15 @@ class ThreadHubDaemon:
             updated = self.registry.get(tid) or rec
             return {"ok": True, "thread": updated.to_dict()}
 
+        if op == "defer_ui":
+            tid = str(req.get("thread_id") or "")
+            rec = self.registry.get(tid)
+            if rec is None:
+                return {"ok": False, "error": f"thread not found: {tid}"}
+            self._remove_pending_terminal(tid)
+            deferred = self.registry.update(tid, defer_ui=True, ui_bound=False)
+            return {"ok": True, "thread": deferred.to_dict()}
+
         if op == "create":
             backend = str(req.get("backend") or "").strip() or default_backend_name()
             cwd = os.path.abspath(str(req.get("cwd") or os.getcwd()))
@@ -177,6 +279,7 @@ class ThreadHubDaemon:
             acp_cmd = req.get("acp_cmd") or None
             wait = bool(req.get("wait", False))
             open_ui = bool(req.get("open_ui", False))
+            defer_ui = bool(req.get("defer_ui", False))
             timeout = float(req.get("timeout") or 300.0)
             has_prompt = isinstance(prompt, str) and bool(prompt.strip())
             if not title:
@@ -200,7 +303,10 @@ class ThreadHubDaemon:
                 return {"ok": False, "error": str(exc)}
 
             if open_ui and rec.backend != BackendKind.ACP.value:
-                self._open_in_zed_terminal_thread(rec.thread_id)
+                if defer_ui:
+                    self.registry.update(rec.thread_id, defer_ui=True)
+                else:
+                    self._open_in_zed_terminal_thread(rec.thread_id)
 
             turn_output = ""
             if has_prompt and wait:
@@ -313,6 +419,7 @@ class ThreadHubDaemon:
         os.chmod(sock, 0o600)
         srv.listen(64)
         srv.settimeout(0.5)
+        threading.Thread(target=self._defer_bind_loop, name="zed-threads-bind", daemon=True).start()
         self._srv = srv
         pid_path(self.state_dir).write_text(f"{os.getpid()}\n", encoding="utf-8")
         try:

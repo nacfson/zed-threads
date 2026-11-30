@@ -29,6 +29,11 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string", "description": "Human-readable title."},
                 "wait": {"type": "boolean", "default": False},
                 "open": {"type": "boolean", "default": True},
+                "focus": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bring Zed to the foreground to open the thread now (default: bind when Zed is next focused).",
+                },
             },
         },
     },
@@ -129,6 +134,7 @@ class McpStdioServer:
         parent = os.environ.get("ZED_THREAD_ID") or None
         if name == "thread_create":
             open_ui = bool(args.get("open", True)) and os.environ.get("ZED_THREADS_NO_OPEN") != "1" and is_zed_running()
+            defer_ui = open_ui and not bool(args.get("focus", False))
             res = rpc_call(
                 {
                     "op": "create",
@@ -139,6 +145,7 @@ class McpStdioServer:
                     "parent_thread_id": parent,
                     "wait": bool(args.get("wait", False)),
                     "open_ui": open_ui,
+                    "defer_ui": defer_ui,
                 },
                 state_dir=self.state_dir,
             )

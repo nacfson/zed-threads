@@ -6,6 +6,7 @@ import glob
 import os
 import pathlib
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -99,6 +100,147 @@ def _desktop_env() -> dict[str, str]:
     if "DISPLAY" not in env and os.path.exists("/tmp/.X11-unix/X0"):
         env["DISPLAY"] = ":0"
     return env
+
+
+def _ensure_atspi_env(env: dict[str, str] | None = None) -> None:
+    """Export the session's a11y bus address when a plain shell did not inherit it."""
+    if os.environ.get("AT_SPI_BUS_ADDRESS"):
+        return
+    base = env or _desktop_env()
+    if not shutil.which("gdbus"):
+        return
+    try:
+        res = subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.a11y.Bus",
+                "--object-path",
+                "/org/a11y/bus",
+                "--method",
+                "org.a11y.Bus.GetAddress",
+            ],
+            env=base,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return
+        match = re.search(r"'(unix:[^']+)'", res.stdout)
+        if not match:
+            return
+        os.environ.setdefault("AT_SPI_BUS_ADDRESS", match.group(1))
+        os.environ.setdefault("AT_SPI_BUS", match.group(1))
+    except Exception:
+        return
+
+
+def focused_app_state() -> str:
+    """"zed", "other", or "unknown" for the currently focused window.
+
+    Zed publishes no AT-SPI tree, so when Zed has focus the desktop has no
+    ACTIVE window at all. That makes "enumeration worked but nothing is ACTIVE"
+    the positive signal for Zed, and any other ACTIVE window a positive signal
+    that focus is somewhere else. A dead accessibility bus is "unknown", which
+    callers must treat as "do not inject keys".
+    """
+    env = _desktop_env()
+    for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if key in env and key not in os.environ:
+            os.environ[key] = env[key]
+    _ensure_atspi_env(env)
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+
+        desktop = Atspi.get_desktop(0)
+        enumerated = False
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if not app:
+                continue
+            enumerated = True
+            app_name = (app.get_name() or "").lower()
+            for j in range(app.get_child_count()):
+                win = app.get_child_at_index(j)
+                if not win:
+                    continue
+                if Atspi.StateType.ACTIVE in win.get_state_set().get_states():
+                    win_name = (win.get_name() or "").lower()
+                    return "zed" if ("zed" in app_name or "zed" in win_name) else "other"
+        return "zed" if enumerated else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def screen_is_locked() -> bool:
+    """True when the GNOME screen shield is up, so synthetic keys cannot land in an entry."""
+    if not shutil.which("gdbus"):
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.ScreenSaver",
+                "--object-path",
+                "/org/gnome/ScreenSaver",
+                "--method",
+                "org.gnome.ScreenSaver.GetActive",
+            ],
+            env=_desktop_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        return res.returncode == 0 and "true" in res.stdout.lower()
+    except Exception:
+        return False
+
+
+def desktop_idle_ms() -> int | None:
+    """Milliseconds since the last input event, via Mutter's idle monitor."""
+    if not shutil.which("gdbus"):
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.Mutter.IdleMonitor",
+                "--object-path",
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                "--method",
+                "org.gnome.Mutter.IdleMonitor.GetIdletime",
+            ],
+            env=_desktop_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        match = re.search(r"uint64\s+(\d+)", res.stdout)
+        if match:
+            return int(match.group(1))
+    except Exception:
+        pass
+    return None
 
 
 def _non_zed_window_is_active() -> bool:
@@ -352,6 +494,7 @@ def trigger_zed_new_terminal_thread(
     shortcut_sender: UInputShortcutSender,
     *,
     settle_s: float = 0.22,
+    assume_focused: bool = False,
 ) -> bool:
     test_cmd = os.environ.get("ZED_THREADS_TRIGGER_CMD", "").strip()
     if test_cmd:
@@ -366,17 +509,18 @@ def trigger_zed_new_terminal_thread(
         )
         return True
 
-    if platform.system() == "Linux":
-        if _non_zed_window_is_active():
-            slot = _zed_gnome_dock_slot()
-            if slot:
-                shortcut_sender.send_super_number(slot)
-                time.sleep(0.28)
-            else:
-                focus_zed_window()
-                time.sleep(settle_s)
-    else:
-        focus_zed_window()
-        time.sleep(settle_s)
+    if not assume_focused:
+        if platform.system() == "Linux":
+            if _non_zed_window_is_active():
+                slot = _zed_gnome_dock_slot()
+                if slot:
+                    shortcut_sender.send_super_number(slot)
+                    time.sleep(0.28)
+                else:
+                    focus_zed_window()
+                    time.sleep(settle_s)
+        else:
+            focus_zed_window()
+            time.sleep(settle_s)
 
     return shortcut_sender.send_new_terminal_shortcut()

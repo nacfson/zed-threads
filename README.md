@@ -66,6 +66,25 @@ The Rust extension in [src/lib.rs](src/lib.rs) exposes two extension capabilitie
 - **MCP context server.** Exposes `thread_create`, `thread_list`, `thread_send`, `thread_logs`, and `thread_delete` tools to Zed agents.
 - **Slash command.** Adds `/threads` in the Agent Panel for quick listing, creation, messaging, log inspection, and deletion.
 
+## Focus behaviour (default: never steal focus)
+
+`zed thread create` starts the session immediately but **does not** open the Zed
+pane right away. The native Terminal Thread is bound the next time Zed is the
+focused window and you have been idle for ~0.8s, so nothing drags your desktop
+away from what you were doing.
+
+```bash
+zed thread create -C ~/repo -t task          # deferred bind (default)
+zed thread open thr_... --defer              # queue an existing thread
+zed thread create --now -C ~/repo -t task    # old behaviour: focus Zed immediately
+```
+
+Deferred threads show `defer` in `zed thread ls`; the hub logs
+`bound deferred thread <id>` when the pane actually opens.
+`ZED_THREADS_FOCUS_POLICY=now` restores the old default,
+`ZED_THREADS_BIND_IDLE_MS` tunes the idle gate, and `ZED_THREADS_BIND_WATCH=0`
+disables the watcher.
+
 ## Offline Zed SQLite cleanup
 
 While Zed is closed, remove archived or legacy `sidebar_threads` entries, `sidebar_terminal_threads` rows, and orphaned `threads.db` subagents with `prune`.

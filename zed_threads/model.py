@@ -77,6 +77,7 @@ class ThreadRecord:
     parent_thread_id: str | None = None
     zed_terminal_ids: list[str] = field(default_factory=list)
     ui_bound: bool = False
+    defer_ui: bool = False
     acp_cmd: str | None = None
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
@@ -99,6 +100,7 @@ class ThreadRecord:
             parent_thread_id=data.get("parent_thread_id"),
             zed_terminal_ids=list(data.get("zed_terminal_ids") or []),
             ui_bound=bool(data.get("ui_bound", False)),
+            defer_ui=bool(data.get("defer_ui", False)),
             acp_cmd=data.get("acp_cmd"),
             created_at=data.get("created_at") or utc_now(),
             updated_at=data.get("updated_at") or utc_now(),
