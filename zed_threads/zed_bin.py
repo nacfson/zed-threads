@@ -140,6 +140,44 @@ def _ensure_atspi_env(env: dict[str, str] | None = None) -> None:
         return
 
 
+def _macos_frontmost_app() -> str | None:
+    """Display name of the frontmost macOS app, via lsappinfo (no Automation grant)."""
+    if not shutil.which("lsappinfo"):
+        return None
+    try:
+        front = subprocess.run(
+            ["lsappinfo", "front"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        first = (front.stdout or "").strip().splitlines()
+        asn = first[0].strip() if first else ""
+        if not asn.startswith("ASN:"):
+            return None
+        info = subprocess.run(
+            ["lsappinfo", "info", "-only", "name", asn],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        match = re.search(r'"([^"]+)"', info.stdout or "")
+        return match.group(1) if match else None
+    except Exception:
+        return None
+
+
+def _macos_focused_app_state() -> str:
+    name = _macos_frontmost_app()
+    if not name:
+        return "unknown"
+    return "zed" if "zed" in name.lower() else "other"
+
+
 def focused_app_state() -> str:
     """"zed", "other", or "unknown" for the currently focused window.
 
@@ -147,8 +185,11 @@ def focused_app_state() -> str:
     ACTIVE window at all. That makes "enumeration worked but nothing is ACTIVE"
     the positive signal for Zed, and any other ACTIVE window a positive signal
     that focus is somewhere else. A dead accessibility bus is "unknown", which
-    callers must treat as "do not inject keys".
+    callers must treat as "do not inject keys". On macOS the frontmost app is
+    reported by lsappinfo, so Zed can be matched positively there.
     """
+    if platform.system() == "Darwin":
+        return _macos_focused_app_state()
     env = _desktop_env()
     for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
         if key in env and key not in os.environ:
@@ -181,7 +222,20 @@ def focused_app_state() -> str:
 
 
 def screen_is_locked() -> bool:
-    """True when the GNOME screen shield is up, so synthetic keys cannot land in an entry."""
+    """True when the screen shield/lock is up, so synthetic keys cannot land in an entry."""
+    if platform.system() == "Darwin":
+        try:
+            res = subprocess.run(
+                ["ioreg", "-n", "Root", "-d", "1"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            return bool(re.search(r'CGSSessionScreenIsLocked"\s*=\s*Yes', res.stdout or ""))
+        except Exception:
+            return False
     if not shutil.which("gdbus"):
         return False
     try:
@@ -210,7 +264,24 @@ def screen_is_locked() -> bool:
 
 
 def desktop_idle_ms() -> int | None:
-    """Milliseconds since the last input event, via Mutter's idle monitor."""
+    """Milliseconds since the last input event (Mutter on Linux, HIDIdleTime on macOS)."""
+    if platform.system() == "Darwin":
+        try:
+            for cmd in (["ioreg", "-c", "IOHIDSystem", "-r", "-d", "1"], ["ioreg", "-l"]):
+                res = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                    check=False,
+                )
+                match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', res.stdout or "")
+                if match:
+                    return int(match.group(1)) // 1_000_000
+        except Exception:
+            return None
+        return None
     if not shutil.which("gdbus"):
         return None
     try:
@@ -434,7 +505,7 @@ class UInputShortcutSender:
         num_key = _KEY_0 if slot == 10 else (_KEY_1 + slot - 1)
         return self._send_chord((_KEY_LEFTMETA,), num_key)
 
-    def send_new_terminal_shortcut(self) -> bool:
+    def send_new_terminal_shortcut(self, activate: bool = True) -> bool:
         if platform.system() == "Linux":
             if self._send_chord((_KEY_LEFTCTRL, _KEY_LEFTALT, _KEY_LEFTSHIFT), _KEY_T):
                 return True
@@ -453,20 +524,14 @@ class UInputShortcutSender:
             return False
 
         if platform.system() == "Darwin" and shutil.which("osascript"):
-            res = subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    'tell application "Zed" to activate',
-                    "-e",
-                    "delay 0.15",
-                    "-e",
-                    'tell application "System Events" to keystroke "t" using {control down, option down, shift down}',
-                ],
-                capture_output=True,
-                timeout=3.0,
-                check=False,
-            )
+            argv = ["osascript"]
+            if activate:
+                argv += ["-e", 'tell application "Zed" to activate', "-e", "delay 0.15"]
+            argv += [
+                "-e",
+                'tell application "System Events" to keystroke "t" using {control down, option down, shift down}',
+            ]
+            res = subprocess.run(argv, capture_output=True, timeout=3.0, check=False)
             return res.returncode == 0
 
         return False
@@ -523,4 +588,4 @@ def trigger_zed_new_terminal_thread(
             focus_zed_window()
             time.sleep(settle_s)
 
-    return shortcut_sender.send_new_terminal_shortcut()
+    return shortcut_sender.send_new_terminal_shortcut(activate=not assume_focused)

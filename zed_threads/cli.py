@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import pathlib
+import platform
 import shlex
 import subprocess
 import sys
@@ -15,7 +16,13 @@ from .hub import ThreadHubDaemon, ping_daemon, rpc_call
 from .mcp_server import McpStdioServer
 from .model import BackendKind, resolve_bin_dir, resolve_state_dir
 from .prune import is_zed_running, prune_zed_databases
-from .zed_bin import find_real_zed_command
+from .zed_bin import (
+    _macos_frontmost_app,
+    desktop_idle_ms,
+    find_real_zed_command,
+    focused_app_state,
+    screen_is_locked,
+)
 
 
 def _print_json(data: Any) -> None:
@@ -168,6 +175,26 @@ def _cmd_open(args: argparse.Namespace) -> int:
     if args.prompt:
         uri = f"zed://agent?prompt={urllib.parse.quote(args.prompt)}"
     os.execvp(real_zed[0], real_zed + [uri])
+    return 0
+
+
+def _cmd_focus(args: argparse.Namespace) -> int:
+    state = focused_app_state()
+    info = {
+        "platform": platform.system(),
+        "focused_app_state": state,
+        "idle_ms": desktop_idle_ms(),
+        "screen_locked": screen_is_locked(),
+        "would_bind": state == "zed" and not screen_is_locked(),
+    }
+    front = _macos_frontmost_app()
+    if front:
+        info["frontmost_app"] = front
+    if args.json:
+        _print_json(info)
+    else:
+        for key, value in info.items():
+            print(f"{key}: {value}")
     return 0
 
 
@@ -350,6 +377,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only queue the bind; the pane appears when Zed is next focused and idle.",
     )
     p_open.set_defaults(func=_cmd_open)
+
+    p_focus = sub.add_parser("focus", help="Show the desktop focus probe used by deferred binding.")
+    p_focus.add_argument("--json", action="store_true")
+    p_focus.set_defaults(func=_cmd_focus)
 
     p_init = sub.add_parser("terminal-init", help="Internal hook called by Zed terminal_init_command.")
     p_init.set_defaults(func=_cmd_terminal_init)
