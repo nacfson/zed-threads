@@ -1,7 +1,0 @@
-#!/bin/sh
-# zed-threads-shim: direct entrypoint for zed thread subcommands.
-set -eu
-
-RESOLVED=$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")
-BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
-exec "$BIN_DIR/zed-threads-launch" "$@"

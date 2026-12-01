@@ -36,10 +36,15 @@ chmod 700 "$WORK/runtime"
   --zed-data-dir "$DATA_DIR" \
   --no-restart-zed >/dev/null
 
+test -x "$PREFIX/bin/zed-thread"
+test -x "$PREFIX/bin/zed-threads-launch"
+test -L "$BIN_DIR/zed"
+test -L "$BIN_DIR/zed-thread"
 test -f "$DATA_DIR/extensions/installed/zed-threads/extension.wasm"
 test -f "$DATA_DIR/extensions/installed/zed-threads/extension.toml"
 test -f "$DATA_DIR/extensions/index.json"
 test -f "$CFG_DIR/settings.json"
+"$BIN_DIR/zed-thread" --version >/dev/null
 
 cat > "$PROJ_DIR/README.md" <<'EOF'
 # E2E probe project

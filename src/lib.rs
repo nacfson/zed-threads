@@ -16,9 +16,7 @@ fn default_launcher_command(subcommand: &str) -> (String, Vec<String>) {
         "/bin/sh".to_string(),
         vec![
             "-c".to_string(),
-            format!(
-                "exec \"$HOME/.local/share/zed-threads/bin/zed-threads-launch\" {subcommand}"
-            ),
+            format!("exec \"$HOME/.local/share/zed-threads/bin/zed-threads-launch\" {subcommand}"),
         ],
     )
 }
@@ -33,16 +31,14 @@ impl zed::Extension for ZedThreadsExtension {
         context_server_id: &ContextServerId,
         project: &Project,
     ) -> Result<zed::Command> {
-        let configured_launcher = ContextServerSettings::for_project(
-            context_server_id.as_ref(),
-            project,
-        )
-        .ok()
-        .and_then(|s| s.settings)
-        .and_then(|val| serde_json::from_value::<ContextSettings>(val).ok())
-        .and_then(|cfg| cfg.launcher_path)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        let configured_launcher =
+            ContextServerSettings::for_project(context_server_id.as_ref(), project)
+                .ok()
+                .and_then(|s| s.settings)
+                .and_then(|val| serde_json::from_value::<ContextSettings>(val).ok())
+                .and_then(|cfg| cfg.launcher_path)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
 
         if let Some(launcher) = configured_launcher {
             return Ok(zed::Command {
@@ -70,19 +66,23 @@ impl zed::Extension for ZedThreadsExtension {
             return Ok(vec![]);
         }
         let items = [
-            ("ls", "List managed threads"),
-            ("create", "Create a new thread"),
-            ("open", "Open an existing thread in a Zed Terminal Thread"),
-            ("send", "Send a prompt to an existing thread"),
-            ("logs", "Show recent output from a thread"),
-            ("delete", "Delete a managed thread"),
+            ("ls", "List managed sessions"),
+            ("create", "Create a new agent session"),
+            ("send", "Send a prompt to an existing session"),
+            ("logs", "Show recent output from a session"),
+            (
+                "attach",
+                "Show a snapshot of a session (use terminal for live attach)",
+            ),
+            ("approvals", "List pending human approvals"),
+            ("delete", "Delete a managed session"),
         ];
         Ok(items
             .into_iter()
             .map(|(verb, label)| SlashCommandArgumentCompletion {
                 label: format!("{verb} - {label}"),
                 new_text: format!("{verb} "),
-                run_command: verb == "ls",
+                run_command: verb == "ls" || verb == "approvals",
             })
             .collect())
     }
@@ -107,7 +107,8 @@ impl zed::Extension for ZedThreadsExtension {
             .arg("-c")
             .arg("exec \"$HOME/.local/share/zed-threads/bin/zed-threads-launch\" \"$@\"")
             .arg("zed-threads-launch")
-            .args(effective_args);
+            .args(effective_args)
+            .env("ZED_THREADS_SLASH_CMD", "1");
 
         if let Some(wt) = worktree {
             cmd = cmd.env("ZED_THREADS_WORKTREE", wt.root_path());

@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"codex_thr_002"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"cmd_1","type":"command_execution","command":"cargo test"}}
+{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","aggregated_output":"ok 3 passed"}}
+{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"All 3 tests passed."}}
+{"type":"turn.completed"}

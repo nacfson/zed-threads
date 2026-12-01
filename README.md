@@ -1,10 +1,17 @@
 # zed-threads
 
-Zed plugin, session hub, MCP context server, and CLI wrapper for creating, driving, attaching, and deleting native Zed Terminal Threads from terminal commands.
+Local broker daemon, MCP server, Zed extension, and CLI for running background coding agents (`claude`, `codex`, `opencode`, `agy`, `shell`) across workspaces and git worktrees, attaching live from Zed Terminal Threads, and approving risky actions locally without stealing editor focus.
 
-Stock Zed exposes no native CLI or extension API for spawning or deleting live entries in `sidebar_terminal_threads` from outside the editor. This repository pairs a Rust WebAssembly Zed plugin with an isolated `tmux` session hub and a `zed` CLI shim so any terminal shell or active agent session can open real interactive Antigravity or shell Terminal Threads in Zed and remove them cleanly on delete.
+## Architecture
+
+- **Single Rust binary (`zed-thread`)**: runs the local background broker daemon, the `zed` CLI passthrough shim (via symlink `zed -> zed-thread`), the `stdio` MCP proxy for Zed's extension, and local management commands.
+- **No `tmux`, no Python, no ACP**: runs JSON streaming CLIs (`claude`, `codex`, `opencode`) directly and uses an embedded PTY (`portable-pty`) for `agy`, interactive shells, and TUIs.
+- **Zero focus stealing**: background session creation, prompting, and worktree management never invoke `zed <path>`, `zed://`, `/dev/uinput`, or Accessibility APIs. You pull a session into any Zed Terminal Thread on demand with `zed thread attach <id>`.
+- **Local-only security & approvals**: the daemon listens only on `127.0.0.1:<port>` (default `17321`) with a single owner-only password file (`broker.token`, `0600`) and `Host`/`Origin` checks. Remote agents (such as Hermes) connect over your own encrypted tunnel (dev-tunnel, Tailscale Serve, or SSH port-forward). Risky actions (`session.delete`, `workspace.remove_worktree`) pause with `pending_approval` and can **only** be allowed, rejected, or revised from your local terminal — never over HTTP/MCP.
 
 ## Install
+
+Requires Rust (`cargo`) to build the native broker binary on macOS or Linux (native & Flatpak Zed). A prebuilt `extension.wasm` (`wasm32-wasip2`) is included.
 
 ```bash
 git clone https://github.com/nacfson/zed-threads.git
@@ -12,95 +19,100 @@ cd zed-threads
 ./install.sh
 ```
 
-`install.sh` ships a prebuilt `extension.wasm` component compiled for `wasm32-wasip2`, so target machines need only Python 3 and `tmux`. It installs the Zed plugin, configures `agent.terminal_init_command` and `context_servers` in Zed `settings.json`, binds `ctrl-alt-shift-t` to `agent::NewTerminalThread` in `keymap.json`, and links `zed` and `zed-thread` into `~/.local/bin`.
+`install.sh` builds `broker/Cargo.toml` in release mode, installs `zed-thread`, `zed` (symlink), and `zed-threads-launch` into `~/.local/share/zed-threads/bin`, links `zed` and `zed-thread` into `~/.local/bin`, installs the Zed WASM extension, and registers `context_servers.zed-threads` in Zed's `settings.json` without restarting a running Zed window (pass `--restart-zed` to opt in).
 
-By default `install.sh` leaves any running Zed process untouched so editor windows and terminals reload settings in place. Pass `--restart-zed` when running outside Zed to restart the editor and clean stale `sidebar_threads` entries offline.
+Ensure `~/.local/bin` precedes system Zed binaries on `PATH`. On Flatpak Zed hosts, [bin/zed-threads-launch](bin/zed-threads-launch) automatically crosses to the host via `flatpak-spawn --host`.
 
-Ensure `~/.local/bin` precedes system Zed binaries on `PATH`. On Flatpak Zed hosts, [bin/zed-threads-launch](bin/zed-threads-launch) automatically crosses from the sandbox to the host via `flatpak-spawn --host`.
+## Connecting Remote Agents (e.g. Hermes)
+
+1. Start the local broker daemon and print your local password:
+
+```bash
+zed-thread daemon start
+zed-thread token show
+```
+
+2. Forward `127.0.0.1:17321` over an encrypted tunnel you control (for example SSH `ssh -R 17321:127.0.0.1:17321 ...`, Tailscale Serve, or VS Code/dev-tunnel).
+3. Point Hermes (or any Streamable HTTP MCP client) at `http://127.0.0.1:17321/mcp` with header `Authorization: Bearer <password>`.
+4. Rotate the password anytime with:
+
+```bash
+zed-thread token rotate
+```
 
 ## Terminal commands
 
-Any flag other than `thread` or `threads` forwards straight to the real Zed executable.
+Any `zed` invocation other than `zed thread ...` or `zed threads ...` passes straight through to the real Zed executable.
 
 ```bash
-# Create an interactive Antigravity session inside a live Zed Terminal Thread
-TID=$(zed thread create -C ~/Projects/my-repo -t "antigravity")
+# Manage workspaces and git worktrees
+zed-thread workspace create --git-worktree --repo-path ~/Projects/my-repo --branch-slug feat-fix
+zed-thread workspace list
 
-# Create a stateful shell Terminal Thread and run an initial command
-SID=$(zed thread create -b shell -t "tests" --wait -p "pytest -q")
+# Create a background agent session (zero focus stealing)
+SID=$(zed thread create -b claude -C ~/Projects/my-repo -t "fix-bug")
 
-# Create a headless worker without triggering a Zed UI tab
-HID=$(zed thread create -b agy --no-open -p "Summarize git status")
+# Create a shell session and run an initial command
+SH=$(zed thread create -b shell -C ~/Projects/my-repo --wait -p "cargo test")
 
-# List managed threads
+# Send follow-up turns, steer, or interrupt
+zed-thread turn send "$SID" "Add a regression test for the edge case"
+zed-thread turn steer "$SID" "Keep changes minimal" --interrupt-active
+zed-thread turn interrupt "$SID"
+
+# Inspect sessions and recent output
 zed thread ls
+zed thread logs "$SID" -n 50
 
-# Send another turn to an existing thread
-zed thread send "$SID" "git status -s"
+# Attach live from any Zed Terminal Thread (Ctrl-C interrupts; session delete exits 0)
+zed thread attach "$SID"
 
-# Read captured session output
-zed thread logs "$TID" -n 50
+# Non-blocking snapshot (also used automatically by Zed's /threads attach slash command)
+zed thread attach "$SID" --snapshot
 
-# Attach from any terminal or open an unattached thread in Zed
-zed thread attach "$HID"
-zed thread open "$HID"
+# Review and resolve pending human approvals (local CLI only)
+zed-thread approval list
+zed-thread approval allow <approval_id>
+zed-thread approval reject <approval_id> --note "Not ready yet"
+zed-thread approval revise <approval_id> --note "Keep the branch, delete only the session"
 
-# Kill the session and close the live Zed Terminal Thread immediately
-zed thread delete "$TID" "$SID"
+# Delete a session (or trigger approval flow when called remotely)
+zed thread delete "$SID"
 ```
 
-When no `-b` flag is given, `zed thread create` defaults to `agy` if the `agy` CLI is installed and falls back to `shell` otherwise. Supported backends are `agy`, `shell`, `claude`, `codex`, `opencode`, and `acp`. Every session scrubs inherited parent-agent tokens such as `ANTIGRAVITY_*` and `CLAUDECODE` and exports `ZED_THREAD_ID`, so agents inside one thread can spawn and delete sibling or child threads recursively.
+Supported backends: `claude`, `codex`, `opencode`, `agy`, and `shell`. Every spawned process scrubs parent-agent tokens (`ANTIGRAVITY_*`, `CLAUDECODE`, `ZED_THREADS_STATE_DIR`) and exports `ZED_THREAD_ID`, allowing child sessions to coordinate cleanly without leaking broker internals.
 
-## Live Zed Terminal Threads
+## Zed extension & MCP tools
 
-Each session runs inside a dedicated `tmux` server using `state_dir/tmux.sock` with the `tmux` status bar disabled so Zed renders a native Terminal Thread card.
-
-- **Zero-click UI attach.** When Zed is running and `--no-open` or `ZED_THREADS_NO_OPEN=1` is not set, creating a thread focuses Zed if another window is active, sends `ctrl-alt-shift-t` to open a new Zed Terminal Thread, and claims `agent.terminal_init_command` to `exec` `zed-threads-launch attach` inside that tab.
-- **Manual tabs stay clean.** Clicking `+` for a manual Terminal Thread in Zed sees an empty attach queue, receives a no-op `:` from `terminal-init`, and starts a normal user shell.
-- **Live sidebar removal.** Running `zed thread delete` kills the underlying `tmux` session so the attached PTY exits with status `0`. Zed detects the clean exit, closes the Terminal Thread pane, and removes its row from `sidebar_terminal_threads` while the editor stays open.
-
-## Zed plugin and MCP server
-
-The Rust extension in [src/lib.rs](src/lib.rs) exposes two extension capabilities alongside the host hub.
-
-- **MCP context server.** Exposes `thread_create`, `thread_list`, `thread_send`, `thread_logs`, and `thread_delete` tools to Zed agents.
-- **Slash command.** Adds `/threads` in the Agent Panel for quick listing, creation, messaging, log inspection, and deletion.
-
-## Focus behaviour (default: never steal focus)
-
-`zed thread create` starts the session immediately but **does not** open the Zed
-pane right away. The native Terminal Thread is bound the next time Zed is the
-focused window and you have been idle for ~0.8s, so nothing drags your desktop
-away from what you were doing.
-
-```bash
-zed thread create -C ~/repo -t task          # deferred bind (default)
-zed thread open thr_... --defer              # queue an existing thread
-zed thread create --now -C ~/repo -t task    # old behaviour: focus Zed immediately
-```
-
-Deferred threads show `defer` in `zed thread ls`; the hub logs
-`bound deferred thread <id>` when the pane actually opens.
-`ZED_THREADS_FOCUS_POLICY=now` restores the old default,
-`ZED_THREADS_BIND_IDLE_MS` tunes the idle gate, and `ZED_THREADS_BIND_WATCH=0`
-disables the watcher.
+- **MCP tools** (exposed via `http://127.0.0.1:17321/mcp` and Zed's `stdio` proxy):
+  - Workspaces: `workspace_create`, `workspace_list`, `workspace_remove`
+  - Sessions & turns: `session_create`, `session_list`, `session_status`, `session_delete`, `turn_send`, `turn_steer`, `turn_interrupt`, `events_read`, `approvals_list`
+  - Legacy aliases: `thread_create`, `thread_list`, `thread_send`, `thread_logs`, `thread_delete`
+  - `approval_resolve` is intentionally **not** exposed as an MCP tool or HTTP endpoint.
+- **Slash command (`/threads`)**: quick access to `ls`, `create`, `send`, `logs`, `attach` (snapshot), `approvals`, and `delete` inside Zed's Agent Panel.
 
 ## Offline Zed SQLite cleanup
 
-While Zed is closed, remove archived or legacy `sidebar_threads` entries, `sidebar_terminal_threads` rows, and orphaned `threads.db` subagents with `prune`.
+While Zed is closed, clean archived or orphaned `sidebar_threads`, `sidebar_terminal_threads`, and `threads.db` subagents with:
 
 ```bash
 zed thread prune --dry-run
 zed thread prune
 ```
 
-`prune` checks whether Zed is running before writing to Zed SQLite databases and deletes matching `parent_id` descendants together.
+`prune` refuses to write while Zed is running.
 
 ## Development and tests
 
 ```bash
+# Build and test the native broker
+cargo test --manifest-path broker/Cargo.toml
+cargo clippy --manifest-path broker/Cargo.toml --all-targets -- -D warnings
+
+# Rebuild the Zed WASM extension
 ./scripts/build-wasm.sh
-ZED_THREADS_NO_OPEN=1 python3 -m unittest tests/test_unit.py tests/test_e2e_protocols.py -v
+
+# Optional headless Flatpak Zed smoke test (when Flatpak Zed + gnome-shell are available)
 ./tests/test_e2e_zed_headless.sh
 ```
 

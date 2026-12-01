@@ -31,42 +31,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -x "$PREFIX/bin/zed-thread" ]; then
-  "$PREFIX/bin/zed-thread" daemon --stop >/dev/null 2>&1 || true
-fi
-
-for dir in "$BIN_DIR" "$HOME/bin"; do
-  for name in zed zed-thread; do
-    target="$dir/$name"
-    if [ -L "$target" ] && grep -q "zed-threads-shim" "$target" 2>/dev/null; then
-      rm -f "$target"
-    fi
-  done
-done
-
 DATA_DIRS=()
 if [ -n "$EXPLICIT_DATA_DIR" ]; then
   DATA_DIRS+=("$EXPLICIT_DATA_DIR")
 else
   DATA_DIRS+=("$HOME/.local/share/zed" "$HOME/.var/app/dev.zed.Zed/data/zed" "$HOME/Library/Application Support/Zed")
 fi
-
-for d in "${DATA_DIRS[@]}"; do
-  rm -rf "$d/extensions/installed/zed-threads"
-  idx_file="$d/extensions/index.json"
-  if [ -f "$idx_file" ]; then
-    python3 - "$idx_file" <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-data = json.loads(p.read_text(encoding="utf-8"))
-if "zed-threads" in data.get("extensions", {}):
-    data["extensions"].pop("zed-threads", None)
-    tmp = p.with_name(".index.json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(p)
-PY
-  fi
-done
 
 CONFIG_DIRS=()
 if [ -n "$EXPLICIT_CONFIG_DIR" ]; then
@@ -75,15 +45,44 @@ else
   CONFIG_DIRS+=("$HOME/.config/zed" "$HOME/.var/app/dev.zed.Zed/config/zed" "$HOME/Library/Application Support/Zed")
 fi
 
-for c in "${CONFIG_DIRS[@]}"; do
-  if [ -d "$PREFIX/zed_threads" ]; then
-    PYTHONPATH="$PREFIX" python3 - "$c/settings.json" "$c/keymap.json" <<'PY'
-import pathlib, sys
-from zed_threads.jsonc import unmerge_zed_keymap, unmerge_zed_settings
-unmerge_zed_settings(pathlib.Path(sys.argv[1]))
-unmerge_zed_keymap(pathlib.Path(sys.argv[2]))
-PY
-  fi
+if [ -x "$PREFIX/bin/zed-thread" ]; then
+  "$PREFIX/bin/zed-thread" daemon stop >/dev/null 2>&1 || true
+  for c in "${CONFIG_DIRS[@]}"; do
+    for d in "${DATA_DIRS[@]}"; do
+      "$PREFIX/bin/zed-thread" uninstall-config \
+        --zed-config-dir "$c" \
+        --zed-data-dir "$d" >/dev/null 2>&1 || true
+    done
+  done
+fi
+
+for d in "${DATA_DIRS[@]}"; do
+  rm -rf "$d/extensions/installed/zed-threads"
+done
+
+is_managed_shim() {
+  local target="$1"
+  [ -L "$target" ] || return 1
+  local link
+  link=$(readlink "$target" 2>/dev/null || true)
+  case "$link" in
+    "$PREFIX"/*) return 0 ;;
+  esac
+  grep -q "zed-threads-shim" "$target" 2>/dev/null
+}
+
+SEARCH_BIN_DIRS=("$BIN_DIR")
+if [ -z "$EXPLICIT_CONFIG_DIR" ] && [ -z "$EXPLICIT_DATA_DIR" ] && [ "$BIN_DIR" != "$HOME/bin" ]; then
+  SEARCH_BIN_DIRS+=("$HOME/bin")
+fi
+
+for dir in "${SEARCH_BIN_DIRS[@]}"; do
+  for name in zed zed-thread; do
+    target="$dir/$name"
+    if is_managed_shim "$target"; then
+      rm -f "$target"
+    fi
+  done
 done
 
 rm -rf "$PREFIX"
