@@ -194,6 +194,13 @@ def _cmd_focus(args: argparse.Namespace) -> int:
     granted = macos_keystroke_granted()
     if granted is not None:
         info["keystroke_permitted"] = granted
+        if not granted:
+            print(
+                "macOS: this process cannot post synthetic keystrokes (no Accessibility "
+                "grant). A hub started from here will never bind deferred threads — start "
+                "it from inside Zed, or grant Accessibility to the interpreter.",
+                file=sys.stderr,
+            )
     if args.json:
         _print_json(info)
     else:

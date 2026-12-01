@@ -26,6 +26,7 @@ from .zed_bin import (
     UInputShortcutSender,
     desktop_idle_ms,
     focused_app_state,
+    macos_keystroke_granted,
     screen_is_locked,
     trigger_zed_new_terminal_thread,
 )
@@ -420,6 +421,15 @@ class ThreadHubDaemon:
         srv.listen(64)
         srv.settimeout(0.5)
         threading.Thread(target=self._defer_bind_loop, name="zed-threads-bind", daemon=True).start()
+        if macos_keystroke_granted() is False:
+            print(
+                "[zed-threads] WARNING: this hub cannot post synthetic keystrokes "
+                "(macOS Accessibility is not granted to its launch context); deferred "
+                "threads will not bind. Restart the hub from inside Zed, or grant "
+                "Accessibility to the interpreter.",
+                file=sys.stderr,
+                flush=True,
+            )
         self._srv = srv
         pid_path(self.state_dir).write_text(f"{os.getpid()}\n", encoding="utf-8")
         try:
