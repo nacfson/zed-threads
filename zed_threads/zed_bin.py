@@ -263,6 +263,31 @@ def screen_is_locked() -> bool:
         return False
 
 
+def macos_keystroke_granted() -> bool | None:
+    """Whether this process may post synthetic keystrokes (macOS UI scripting).
+
+    `UI elements enabled` answers exactly that without typing anything; None
+    means "not macOS" or "could not ask".
+    """
+    if platform.system() != "Darwin" or not shutil.which("osascript"):
+        return None
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", 'tell application "System Events" to get UI elements enabled'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        text = (res.stdout or "").strip().lower()
+        if res.returncode == 0 and text in ("true", "false"):
+            return text == "true"
+    except Exception:
+        return None
+    return None
+
+
 def desktop_idle_ms() -> int | None:
     """Milliseconds since the last input event (Mutter on Linux, HIDIdleTime on macOS)."""
     if platform.system() == "Darwin":

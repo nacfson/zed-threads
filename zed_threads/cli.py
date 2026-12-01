@@ -21,6 +21,7 @@ from .zed_bin import (
     desktop_idle_ms,
     find_real_zed_command,
     focused_app_state,
+    macos_keystroke_granted,
     screen_is_locked,
 )
 
@@ -190,6 +191,9 @@ def _cmd_focus(args: argparse.Namespace) -> int:
     front = _macos_frontmost_app()
     if front:
         info["frontmost_app"] = front
+    granted = macos_keystroke_granted()
+    if granted is not None:
+        info["keystroke_permitted"] = granted
     if args.json:
         _print_json(info)
     else:
