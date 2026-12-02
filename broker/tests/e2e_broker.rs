@@ -616,3 +616,321 @@ fn test_zed_shim_passthrough_latency_and_exit_code() {
         "passthrough took unexpectedly long: {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn test_pty_input_base64_and_hex_and_attach_stdin_forwarding() {
+    use base64::Engine as _;
+    use std::io::Write;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // Start a real daemon on an ephemeral port so the `zed-thread attach` subprocess can connect.
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("config.json"), r#"{"port": 0}"#).unwrap();
+
+    let (base_url, token, rt, handle) = spawn_test_server(&state_dir).await;
+    // Write daemon.json pointing to our in-process test server so `zed-thread attach` discovers it.
+    let daemon_info = json!({
+        "pid": std::process::id(),
+        "bind_url": base_url,
+        "started_at": chrono::Utc::now().to_rfc3339(),
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    fs::write(
+        state_dir.join("daemon.json"),
+        serde_json::to_string_pretty(&daemon_info).unwrap(),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // Create a live interactive PTY shell session.
+    let created: Value = client
+        .post(format!("{base_url}/api/tool/session_create"))
+        .bearer_auth(&token)
+        .json(&json!({ "arguments": { "cwd": ws_dir, "backend": "shell" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], true);
+    let sid = created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify /pty-input rejects missing/conflicting fields with 400 JSON.
+    let empty_resp = client
+        .post(format!("{base_url}/sessions/{sid}/pty-input"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), 400);
+
+    let both_resp = client
+        .post(format!("{base_url}/sessions/{sid}/pty-input"))
+        .bearer_auth(&token)
+        .json(&json!({ "data_b64": "YQ==", "data_hex": "61" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(both_resp.status(), 400);
+
+    // 1. Send command via real base64 (`data_b64`).
+    let b64_cmd = base64::engine::general_purpose::STANDARD.encode("echo B64_OK\n");
+    let r_b64 = client
+        .post(format!("{base_url}/sessions/{sid}/pty-input"))
+        .bearer_auth(&token)
+        .json(&json!({ "data_b64": b64_cmd }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_b64.status(), 200);
+
+    // 2. Send command via hex (`data_hex`).
+    let hex_cmd: String = b"echo HEX_OK\n"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let r_hex = client
+        .post(format!("{base_url}/sessions/{sid}/pty-input"))
+        .bearer_auth(&token)
+        .json(&json!({ "data_hex": hex_cmd }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_hex.status(), 200);
+
+    // Wait for both outputs to hit pty.log.
+    let mut saw_both = false;
+    for _ in 0..40 {
+        let page = rt.core.store.read_pty_bytes_from(&sid, 0, 0).unwrap();
+        let text = String::from_utf8_lossy(&page.data);
+        if text.contains("B64_OK") && text.contains("HEX_OK") {
+            saw_both = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_both, "expected both B64_OK and HEX_OK in PTY log");
+
+    // 3. Spawn `zed-thread attach <sid>` with piped stdin, write a command + raw escape sequence
+    //    (simulating typing + DA2 reply), verify it reaches the PTY and streams back to stdout,
+    //    and verify attach exits 0 when the session is deleted.
+    let mut attach_child = Command::new(broker_bin())
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["attach", &sid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = attach_child.stdin.take().unwrap();
+        stdin.write_all(b"echo ATTACH_STDIN_OK\n").unwrap();
+        stdin.flush().unwrap();
+        // Close stdin (EOF) while session is still alive; attach must keep streaming.
+    }
+
+    let mut saw_attach_input = false;
+    for _ in 0..40 {
+        let page = rt.core.store.read_pty_bytes_from(&sid, 0, 0).unwrap();
+        if String::from_utf8_lossy(&page.data).contains("ATTACH_STDIN_OK") {
+            saw_attach_input = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_attach_input,
+        "stdin written to `zed-thread attach` never reached the PTY session"
+    );
+
+    // Delete the session; `attach` should exit cleanly with code 0.
+    rt.delete_session_unchecked(&sid, true).unwrap();
+    let out = tokio::task::spawn_blocking(move || attach_child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "attach exited non-zero on delete: {:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let attach_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        attach_stdout.contains("ATTACH_STDIN_OK"),
+        "attach stdout missing echoed marker: {attach_stdout}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_pty_attach_tty_da2_reply_and_detach() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::{Read, Write};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("config.json"), r#"{"port": 0}"#).unwrap();
+
+    // Mock TUI CLI that sends a DA2 probe (ESC[>c) and blocks reading until the 'c' terminator.
+    let mock_tui = tmp.path().join("mock-da2-tui");
+    fs::write(
+        &mock_tui,
+        r#"#!/bin/sh
+stty raw -echo 2>/dev/null || true
+printf '\033[>c'
+buf=""
+while true; do
+    ch=$(dd bs=1 count=1 2>/dev/null)
+    buf="${buf}${ch}"
+    case "$ch" in
+        c) break ;;
+    esac
+done
+printf 'DA2_RESCUED\r\n'
+sleep 30
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_tui, fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("ZED_THREADS_AGY_BIN", &mock_tui);
+
+    let (base_url, token, rt, handle) = spawn_test_server(&state_dir).await;
+    let daemon_info = json!({
+        "pid": std::process::id(),
+        "bind_url": base_url,
+        "started_at": chrono::Utc::now().to_rfc3339(),
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    fs::write(
+        state_dir.join("daemon.json"),
+        serde_json::to_string_pretty(&daemon_info).unwrap(),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("{base_url}/api/tool/session_create"))
+        .bearer_auth(&token)
+        .json(&json!({ "arguments": { "cwd": ws_dir, "backend": "agy" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], true);
+    let sid = created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait for the 4-byte DA2 query ESC[>c to land in pty.log (mock TUI is now blocked).
+    let mut saw_da2_query = false;
+    for _ in 0..40 {
+        let page = rt.core.store.read_pty_bytes_from(&sid, 0, 0).unwrap();
+        if page.data.windows(4).any(|w| w == b"\x1b[>c") {
+            saw_da2_query = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_da2_query, "mock TUI did not emit DA2 probe");
+
+    // Run `zed-thread attach <sid>` inside a real PTY (simulating a Zed Terminal Thread).
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cb = CommandBuilder::new(broker_bin());
+    cb.arg("--state-dir");
+    cb.arg(&state_dir);
+    cb.arg("attach");
+    cb.arg(&sid);
+    let mut child = pair.slave.spawn_command(cb).unwrap();
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+
+    // Read outer PTY output in a background thread so we can detect the DA2 query and the banner.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = out_tx.send(buf[..n].to_vec());
+                }
+            }
+        }
+    });
+
+    // Wait until outer terminal receives the replayed ESC[>c from attach, then answer with DA2
+    // reply (no newline!) — only succeeds if attach entered raw mode and forwards stdin.
+    let mut captured = Vec::new();
+    let mut answered = false;
+    let mut rescued = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+        {
+            captured.extend_from_slice(&chunk);
+            if !answered && captured.windows(4).any(|w| w == b"\x1b[>c") {
+                writer.write_all(b"\x1b[>0;276;0c").unwrap();
+                writer.flush().unwrap();
+                answered = true;
+            }
+            if String::from_utf8_lossy(&captured).contains("DA2_RESCUED") {
+                rescued = true;
+                break;
+            }
+        }
+    }
+    assert!(answered, "outer TTY never received replayed DA2 query");
+    assert!(
+        rescued,
+        "DA2 reply sent via TTY attach did not revive blocked TUI (captured={:?})",
+        String::from_utf8_lossy(&captured)
+    );
+
+    // Send Ctrl-] (0x1d) to detach cleanly without deleting the session.
+    writer.write_all(&[0x1d]).unwrap();
+    writer.flush().unwrap();
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "attach should exit 0 on Ctrl-] detach");
+    assert!(
+        rt.core.store.get_session(&sid).unwrap().is_some(),
+        "Ctrl-] detach must keep the background session alive"
+    );
+
+    rt.delete_session_unchecked(&sid, true).unwrap();
+    std::env::remove_var("ZED_THREADS_AGY_BIN");
+    handle.abort();
+}

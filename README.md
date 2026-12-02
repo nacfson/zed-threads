@@ -67,7 +67,7 @@ zed-thread turn interrupt "$SID"
 zed thread ls
 zed thread logs "$SID" -n 50
 
-# Attach live from any Zed Terminal Thread (Ctrl-C interrupts; session delete exits 0)
+# Attach live from any Zed Terminal Thread (interactive stdin + resize for PTY sessions; Ctrl-] detaches; Ctrl-C interrupts JSON turns; session delete exits 0)
 zed thread attach "$SID"
 
 # Non-blocking snapshot (also used automatically by Zed's /threads attach slash command)

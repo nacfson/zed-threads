@@ -3,12 +3,13 @@ use crate::core::store::LosslessEventCursor;
 use crate::mcp::auth::{auth_middleware, AuthState};
 use crate::mcp::tools::{BrokerMcpHandler, BrokerRuntime};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use futures_util::stream::Stream;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -46,7 +47,10 @@ pub struct ToolCallBody {
 
 #[derive(Deserialize)]
 pub struct PtyInputBody {
-    pub data_b64: String,
+    #[serde(default)]
+    pub data_b64: Option<String>,
+    #[serde(default)]
+    pub data_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -165,9 +169,12 @@ async fn handle_attach_sse(
             .read_pty_bytes_from(&session_id, q.from_offset, 0)
             .ok();
         let stream = pty_sse_stream(rx, initial.map(|p| p.data).unwrap_or_default(), guard);
-        return Sse::new(stream)
+        let mut resp = Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
             .into_response();
+        resp.headers_mut()
+            .insert("x-broker-session-mode", HeaderValue::from_static("pty"));
+        return resp;
     }
 
     let cursor = match LosslessEventCursor::open(
@@ -186,9 +193,12 @@ async fn handle_attach_sse(
     };
 
     let stream = events_sse_stream(cursor, guard);
-    Sse::new(stream)
+    let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+        .into_response();
+    resp.headers_mut()
+        .insert("x-broker-session-mode", HeaderValue::from_static("events"));
+    resp
 }
 
 fn events_sse_stream(
@@ -261,9 +271,15 @@ async fn handle_pty_input(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<PtyInputBody>,
 ) -> Response {
-    let bytes = match hex_or_raw_decode(&body.data_b64) {
+    let bytes = match decode_pty_input(&body) {
         Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response()
+        }
     };
     match state.runtime.pty.write_input(&session_id, &bytes) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
@@ -290,12 +306,32 @@ async fn handle_pty_resize(
     }
 }
 
-fn hex_or_raw_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
+fn decode_pty_input(body: &PtyInputBody) -> std::result::Result<Vec<u8>, String> {
+    match (&body.data_b64, &body.data_hex) {
+        (Some(_), Some(_)) => Err("provide either data_b64 or data_hex, not both".to_string()),
+        (None, None) => Err("missing data_b64 or data_hex".to_string()),
+        (Some(b64), None) => decode_base64(b64),
+        (None, Some(hex)) => decode_hex(hex),
+    }
+}
+
+fn decode_base64(s: &str) -> std::result::Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|e| format!("invalid base64 payload: {e}"))
+}
+
+fn decode_hex(s: &str) -> std::result::Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    if !trimmed.len().is_multiple_of(2) {
         return Err("invalid hex payload length".to_string());
     }
-    (0..s.len())
+    (0..trimmed.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| format!("invalid hex: {e}")))
+        .map(|i| {
+            u8::from_str_radix(&trimmed[i..i + 2], 16).map_err(|e| format!("invalid hex: {e}"))
+        })
         .collect()
 }
