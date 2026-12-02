@@ -355,3 +355,142 @@ fn test_env_scrubbing_omits_state_dir() {
     );
     assert!(env.get("PATH").unwrap().starts_with("/opt/broker/bin:"));
 }
+
+#[test]
+fn test_startup_reconciliation_reaps_orphan_and_emits_events() {
+    use std::os::unix::process::CommandExt;
+    use zed_threads_broker::core::model::{new_turn_id, Turn, TurnMode, TurnStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let store = BrokerStore::open(&state_dir, 1024 * 1024).unwrap();
+    let mgr = WorkspaceManager::new(store.clone(), vec![]);
+    let ws = mgr.register_directory(&ws_dir).unwrap();
+    let session = make_session(&store, &ws.workspace_id, &ws.root_path);
+
+    // Spawn a detached child in its own session/process group (simulating an orphaned agent).
+    let gc_pid_file = tmp.path().join("orphan_gc.pid");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(format!(
+        "sleep 60 & echo $! > {}; sleep 60",
+        gc_pid_file.display()
+    ));
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid().map_err(std::io::Error::other)?;
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let child_pid = child.id();
+
+    // Wait for grandchild PID to be written.
+    let mut gc_pid: Option<i32> = None;
+    for _ in 0..40 {
+        if let Ok(text) = fs::read_to_string(&gc_pid_file) {
+            if let Ok(p) = text.trim().parse::<i32>() {
+                gc_pid = Some(p);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let gc_pid = gc_pid.expect("orphan child did not spawn grandchild");
+
+    // Record running session + running turn + turn_started event (simulating crash mid-turn).
+    let turn = Turn {
+        turn_id: new_turn_id(),
+        session_id: session.session_id.clone(),
+        mode: TurnMode::Queue,
+        prompt: "orphan turn".to_string(),
+        status: TurnStatus::Running,
+        exit_code: None,
+        started_at: Some(Utc::now()),
+        finished_at: None,
+        created_at: Utc::now(),
+    };
+    store.insert_turn(&turn).unwrap();
+    store
+        .update_session_state(
+            &session.session_id,
+            SessionState::Running,
+            Some(child_pid),
+            None,
+        )
+        .unwrap();
+    store
+        .append_event(
+            &session.session_id,
+            Some(turn.turn_id.clone()),
+            EventKind::TurnStarted,
+            json!({ "driver": "claude_json", "pid": child_pid, "prompt": "orphan turn" }),
+        )
+        .unwrap();
+
+    // Non-reconciling open (e.g. `zed-thread approval list`) must leave running state untouched.
+    let ro_store = BrokerStore::open_without_reconcile(&state_dir, 1024 * 1024).unwrap();
+    assert_eq!(
+        ro_store
+            .get_session(&session.session_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Running
+    );
+    drop(ro_store);
+    drop(store);
+
+    // Re-opening via BrokerStore::open simulates daemon restart and runs reconciliation.
+    let restarted = BrokerStore::open(&state_dir, 1024 * 1024).unwrap();
+    let _ = child.wait();
+
+    // Verify grandchild was reaped via process group kill.
+    let mut gc_dead = false;
+    for _ in 0..20 {
+        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(gc_pid), None).is_err() {
+            gc_dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        gc_dead,
+        "orphaned grandchild {gc_pid} survived startup reconciliation"
+    );
+
+    // Verify DB state updated.
+    let s = restarted.get_session(&session.session_id).unwrap().unwrap();
+    assert_eq!(s.state, SessionState::Stopped);
+    assert_eq!(s.pid, None);
+
+    let turns = restarted.list_turns(&session.session_id).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, TurnStatus::Failed);
+    assert!(turns[0].finished_at.is_some());
+
+    // Verify reconciliation events were appended for cursor-based clients.
+    let page = restarted
+        .read_events_from(&session.session_id, 1, 0)
+        .unwrap();
+    assert!(
+        page.events.iter().any(|e| {
+            e.kind == EventKind::TurnFailed
+                && e.turn_id.as_deref() == Some(turn.turn_id.as_str())
+                && e.payload.get("reconciled") == Some(&json!(true))
+        }),
+        "expected reconciled turn_failed event in {:?}",
+        page.events
+    );
+    assert!(
+        page.events.iter().any(|e| {
+            e.kind == EventKind::SessionStateChanged
+                && e.payload.get("state") == Some(&json!("stopped"))
+                && e.payload.get("reconciled") == Some(&json!(true))
+        }),
+        "expected reconciled session_state_changed event in {:?}",
+        page.events
+    );
+}

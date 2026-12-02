@@ -267,7 +267,7 @@ struct ApprovalRequest {
         *   `opencode`: `opencode run --format json [--session <driver_session_id>] [<profile_args...>] <prompt>`
     *   Spawns each child in its own POSIX process group (`setsid` / `setpgid`), parses NDJSON lines into normalized `SessionEvent` (`TextDelta`, `ToolCall`, `ToolResult`, `TurnCompleted`, `TurnFailed`), extracts `driver_session_id` into `broker.db`, and captures stderr lines as diagnostic events.
 *   **`portable-pty` Fallback (`pty.rs`):**
-    *   Handles `agy` (Antigravity CLI, run interactively via `agy [-i <prompt>]` until a verified headless JSON contract is added), `shell` (default user `$SHELL`), and raw interactive TUIs.
+    *   Handles `shell` (default user `$SHELL`) and non-probing interactive TUIs (not TUIs that block waiting for terminal query replies like DA2 `ESC[>c`). Note: `agy` supports headless flags (`-p`, `--output-format stream-json`, `--input-format stream-json`, `--conversation`, `--effort`, `--mode`) and is moving onto the structured `json_cli` driver once a logged-in `stream-json` schema sample is captured.
     *   Owns the PTY master FD directly inside the daemon (no `tmux` dependency), writes raw output bytes to `sessions/<id>.pty.log`, and broadcasts live byte chunks to attached clients.
     *   Advertises `structured_turns: false` for interactive PTY/TUI sessions (no fragile screen-scraping or cross-shell prompt-hook injection); discrete one-shot shell commands with exact exit codes can be run via `sh -c <cmd>` when requested.
 

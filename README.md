@@ -5,7 +5,8 @@ Local broker daemon, MCP server, Zed extension, and CLI for running background c
 ## Architecture
 
 - **Single Rust binary (`zed-thread`)**: runs the local background broker daemon, the `zed` CLI passthrough shim (via symlink `zed -> zed-thread`), the `stdio` MCP proxy for Zed's extension, and local management commands.
-- **No `tmux`, no Python, no ACP**: runs JSON streaming CLIs (`claude`, `codex`, `opencode`) directly and uses an embedded PTY (`portable-pty`) for `agy`, interactive shells, and TUIs.
+- **No `tmux`, no Python, no ACP**: runs structured JSON streaming CLIs (`claude`, `codex`, `opencode`) directly and uses an embedded PTY (`portable-pty`) for interactive shells and non-probing TUIs.
+  - **PTY driver limits**: the PTY driver is a raw byte relay, not a full terminal emulator. Interactive shells and standard TUIs (`nvim`, `top`) work, but TUIs that block waiting for terminal query replies (such as DA2 `ESC[>c`) will hang in the PTY driver and require a structured JSON CLI driver instead.
 - **Zero focus stealing**: background session creation, prompting, and worktree management never invoke `zed <path>`, `zed://`, `/dev/uinput`, or Accessibility APIs. You pull a session into any Zed Terminal Thread on demand with `zed thread attach <id>`.
 - **Local-only security & approvals**: the daemon listens only on `127.0.0.1:<port>` (default `17321`) with a single owner-only password file (`broker.token`, `0600`) and `Host`/`Origin` checks. Remote agents (such as Hermes) connect over your own encrypted tunnel (dev-tunnel, Tailscale Serve, or SSH port-forward). Risky actions (`session.delete`, `workspace.remove_worktree`) pause with `pending_approval` and can **only** be allowed, rejected, or revised from your local terminal — never over HTTP/MCP.
 
@@ -25,12 +26,14 @@ Ensure `~/.local/bin` precedes system Zed binaries on `PATH`. On Flatpak Zed hos
 
 ## Connecting Remote Agents (e.g. Hermes)
 
-1. Start the local broker daemon and print your local password:
+1. Start the local broker daemon **from a logged-in desktop/GUI session** and print your local password:
 
 ```bash
 zed-thread daemon start
 zed-thread token show
 ```
+
+> **Launch context note:** Start `zed-thread daemon start` from a local GUI/desktop terminal session rather than an SSH-born shell when running real authenticated agent turns (`claude`, `agy`, etc.). Keychain / desktop keyring credentials and OAuth sessions are typically unavailable from headless SSH contexts (for example, `claude auth status` reports `loggedIn: false` and `agy` prompts for OAuth login and times out).
 
 2. Forward `127.0.0.1:17321` over an encrypted tunnel you control (for example SSH `ssh -R 17321:127.0.0.1:17321 ...`, Tailscale Serve, or VS Code/dev-tunnel).
 3. Point Hermes (or any Streamable HTTP MCP client) at `http://127.0.0.1:17321/mcp` with header `Authorization: Bearer <password>`.
@@ -82,6 +85,8 @@ zed thread delete "$SID"
 
 Supported backends: `claude`, `codex`, `opencode`, `agy`, and `shell`. Every spawned process scrubs parent-agent tokens (`ANTIGRAVITY_*`, `CLAUDECODE`, `ZED_THREADS_STATE_DIR`) and exports `ZED_THREAD_ID`, allowing child sessions to coordinate cleanly without leaking broker internals.
 
+> **`agy` backend note:** `agy` currently hangs under the PTY driver because its TUI blocks waiting for a DA2 terminal reply (`ESC[>c`). Migrating `agy` to the structured `json_cli` driver (`agy -p … --output-format stream-json`) is tracked and pending a captured `stream-json` sample from a logged-in shell.
+
 ## Zed extension & MCP tools
 
 - **MCP tools** (exposed via `http://127.0.0.1:17321/mcp` and Zed's `stdio` proxy):
@@ -115,6 +120,8 @@ cargo clippy --manifest-path broker/Cargo.toml --all-targets -- -D warnings
 # Optional headless Flatpak Zed smoke test (when Flatpak Zed + gnome-shell are available)
 ./tests/test_e2e_zed_headless.sh
 ```
+
+Note: `extension.wasm` embeds `rustc` and `CARGO_HOME` registry paths in panic/debug metadata, so rebuilding on a different Rust toolchain version or `CARGO_HOME` produces a minor byte-size difference even for identical `src/lib.rs`.
 
 ## Uninstall
 

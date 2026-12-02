@@ -589,6 +589,14 @@ fn test_zed_shim_passthrough_latency_and_exit_code() {
     let zed_symlink = tmp.path().join("zed");
     std::os::unix::fs::symlink(broker_bin(), &zed_symlink).unwrap();
 
+    // Warm up OS page cache / dynamic linker for the debug binary before timing.
+    let warmup = Command::new(&zed_symlink)
+        .env("ZED_REAL_BIN", &stub_zed)
+        .args(["--version", "warmup"])
+        .output()
+        .unwrap();
+    assert_eq!(warmup.status.code(), Some(42));
+
     let t0 = Instant::now();
     let out = Command::new(&zed_symlink)
         .env("ZED_REAL_BIN", &stub_zed)
@@ -602,7 +610,7 @@ fn test_zed_shim_passthrough_latency_and_exit_code() {
         String::from_utf8_lossy(&out.stdout).trim(),
         "REAL_ZED:--version foo"
     );
-    // Debug binary + shell spawn should still be fast (<250ms; release is <15ms).
+    // Warm debug binary + shell spawn should be fast (<250ms; release is <15ms).
     assert!(
         elapsed < Duration::from_millis(500),
         "passthrough took unexpectedly long: {elapsed:?}"

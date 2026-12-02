@@ -69,17 +69,29 @@ pub fn default_backend_name() -> String {
 }
 
 pub fn kill_process_group(pid: u32) {
-    let pgid = Pid::from_raw(pid as i32);
-    let _ = killpg(pgid, Signal::SIGTERM);
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let raw_pid = pid as i32;
+    let pgid = Pid::from_raw(raw_pid);
+    let neg_pgid = Pid::from_raw(-raw_pid);
+
+    if killpg(pgid, Signal::SIGTERM).is_err() {
+        let _ = nix::sys::signal::kill(pgid, Signal::SIGTERM);
+    }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        // Check if process group still exists (signal 0).
-        if nix::sys::signal::kill(pgid, None).is_err() {
+        // Check if process group or process still exists (signal 0).
+        let group_alive = nix::sys::signal::kill(neg_pgid, None).is_ok();
+        let proc_alive = nix::sys::signal::kill(pgid, None).is_ok();
+        if !group_alive && !proc_alive {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = killpg(pgid, Signal::SIGKILL);
+    if killpg(pgid, Signal::SIGKILL).is_err() {
+        let _ = nix::sys::signal::kill(pgid, Signal::SIGKILL);
+    }
 }
 
 pub fn build_driver_argv(

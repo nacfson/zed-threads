@@ -772,7 +772,7 @@ async fn dispatch(cmd: TopCommand, state_dir: &Path, json_mode: bool) -> Result<
 async fn handle_approval(sub: ApprovalSub, state_dir: &Path, json_mode: bool) -> Result<i32> {
     match sub {
         ApprovalSub::List { status } => {
-            let store = BrokerStore::open(state_dir, 0)?;
+            let store = BrokerStore::open_without_reconcile(state_dir, 0)?;
             let filter = status.as_deref().map(ApprovalStatus::from_db).transpose()?;
             let _ = store.expire_overdue_approvals(chrono::Utc::now());
             let items = store.list_approvals(filter)?;

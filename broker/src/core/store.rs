@@ -107,6 +107,14 @@ pub struct BrokerStore {
 
 impl BrokerStore {
     pub fn open(state_dir: &Path, max_log_bytes: u64) -> Result<Self> {
+        let store = Self::open_without_reconcile(state_dir, max_log_bytes)?;
+        store.reconcile_on_startup()?;
+        Ok(store)
+    }
+
+    /// Open the store without reconciling running sessions/turns (safe for read-only CLI helpers
+    /// invoked while a live daemon owns active subprocesses).
+    pub fn open_without_reconcile(state_dir: &Path, max_log_bytes: u64) -> Result<Self> {
         fs::create_dir_all(state_dir)?;
         let _ = set_owner_only_dir(state_dir);
         let sessions_dir = state_dir.join("sessions");
@@ -117,7 +125,7 @@ impl BrokerStore {
         let conn = open_db(&db_path)?;
         let (global_events, _) = broadcast::channel(BROADCAST_CAPACITY);
 
-        let store = Self {
+        Ok(Self {
             state_dir: state_dir.to_path_buf(),
             sessions_dir,
             db_path,
@@ -131,9 +139,7 @@ impl BrokerStore {
             global_events,
             pty_channels: Arc::new(Mutex::new(HashMap::new())),
             log_lock: Arc::new(Mutex::new(())),
-        };
-        store.reconcile_on_startup()?;
-        Ok(store)
+        })
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -152,19 +158,110 @@ impl BrokerStore {
         self.sessions_dir.join(format!("{session_id}.pty.log"))
     }
 
-    /// Reconcile stale Running sessions/turns after a daemon crash or restart.
+    /// Reconcile stale Running sessions/turns (and orphaned PTY pids) after a daemon crash or restart.
     pub fn reconcile_on_startup(&self) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE sessions SET state = 'stopped', pid = NULL, updated_at = ?1 WHERE state = 'running'",
-            params![now],
-        )?;
-        conn.execute(
-            "UPDATE turns SET status = 'failed', finished_at = ?1 WHERE status = 'running'",
-            params![now],
-        )?;
+        let (stale_sessions, stale_turns) = {
+            let conn = self.conn.lock().unwrap();
+            let mut s_stmt = conn.prepare(
+                "SELECT session_id, pid FROM sessions
+                 WHERE state = 'running' OR (state = 'idle' AND pid IS NOT NULL)",
+            )?;
+            let stale_sessions: Vec<(String, Option<u32>)> = s_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?.map(|v| v as u32),
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(s_stmt);
+
+            let mut t_stmt =
+                conn.prepare("SELECT turn_id, session_id FROM turns WHERE status = 'running'")?;
+            let stale_turns: Vec<(String, String)> = t_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(t_stmt);
+
+            conn.execute(
+                "UPDATE sessions SET state = 'stopped', pid = NULL, updated_at = ?1
+                 WHERE state = 'running' OR (state = 'idle' AND pid IS NOT NULL)",
+                params![now],
+            )?;
+            conn.execute(
+                "UPDATE turns SET status = 'failed', finished_at = ?1 WHERE status = 'running'",
+                params![now],
+            )?;
+            (stale_sessions, stale_turns)
+        };
+
+        // Collect all orphaned PIDs from stale sessions and (as fallback) `turn_started` events.
+        let mut pids_to_reap = std::collections::HashSet::new();
+        for (_sid, pid_opt) in &stale_sessions {
+            if let Some(pid) = pid_opt {
+                if *pid > 1 && *pid != std::process::id() {
+                    pids_to_reap.insert(*pid);
+                }
+            }
+        }
+        for (turn_id, session_id) in &stale_turns {
+            if let Some(pid) = self.find_turn_started_pid(session_id, turn_id) {
+                if pid > 1 && pid != std::process::id() {
+                    pids_to_reap.insert(pid);
+                }
+            }
+        }
+
+        for pid in pids_to_reap {
+            crate::drivers::kill_process_group(pid);
+        }
+
+        // Emit reconciliation events so cursor-based clients (attach, SSE) learn the turn/session died.
+        for (turn_id, session_id) in stale_turns {
+            let _ = self.append_event(
+                &session_id,
+                Some(turn_id),
+                EventKind::TurnFailed,
+                serde_json::json!({
+                    "reason": "daemon_restarted",
+                    "reconciled": true,
+                }),
+            );
+        }
+        for (session_id, _pid) in stale_sessions {
+            let _ = self.append_event(
+                &session_id,
+                None,
+                EventKind::SessionStateChanged,
+                serde_json::json!({
+                    "state": "stopped",
+                    "reason": "daemon_restarted",
+                    "reconciled": true,
+                }),
+            );
+        }
+
         Ok(())
+    }
+
+    fn find_turn_started_pid(&self, session_id: &str, turn_id: &str) -> Option<u32> {
+        let path = self.events_log_path(session_id);
+        let file = fs::File::open(path).ok()?;
+        let mut found = None;
+        for line in BufReader::new(file)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if let Ok(ev) = serde_json::from_str::<SessionEvent>(&line) {
+                if ev.kind == EventKind::TurnStarted && ev.turn_id.as_deref() == Some(turn_id) {
+                    if let Some(pid) = ev.payload.get("pid").and_then(|v| v.as_u64()) {
+                        found = Some(pid as u32);
+                    }
+                }
+            }
+        }
+        found
     }
 
     // --- Workspaces ---
