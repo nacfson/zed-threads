@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"claude_sess_001"}
+{"type":"assistant","session_id":"claude_sess_001","message":{"content":[{"type":"text","text":"Checking repo status."},{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"git status -s"}}]}}
+{"type":"user","session_id":"claude_sess_001","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"M README.md"}]}}
+{"type":"assistant","session_id":"claude_sess_001","message":{"content":[{"type":"text","text":" Done."}]}}
+{"type":"result","subtype":"success","session_id":"claude_sess_001","result":"Checking repo status. Done."}

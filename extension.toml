@@ -1,8 +1,8 @@
 id = "zed-threads"
 name = "Zed Threads"
-version = "0.2.0"
+version = "0.3.0"
 schema_version = 1
-description = "Create, attach, inspect, message, and delete live Zed Terminal Threads and Antigravity sessions from terminal commands and MCP tools."
+description = "Local broker daemon, MCP server, and CLI for running background coding agents, git worktrees, local approvals, and live Zed Terminal Thread attachment."
 repository = "https://github.com/nacfson/zed-threads"
 authors = ["nacfson"]
 
@@ -13,5 +13,5 @@ version = "0.7.0"
 [context_servers.zed-threads]
 
 [slash_commands.threads]
-description = "List, create, message, or delete managed Zed agent threads"
+description = "List, create, attach, approve, message, or delete managed agent sessions"
 requires_argument = false
