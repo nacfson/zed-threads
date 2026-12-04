@@ -495,3 +495,99 @@ fn test_startup_reconciliation_reaps_orphan_and_emits_events() {
         page.events
     );
 }
+
+#[test]
+fn test_sqlite_migration_adds_ui_bind_idempotently() {
+    use rusqlite::Connection;
+    use zed_threads_broker::core::model::LegacyThreadRecord;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("broker.db");
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            root_path TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            git_repo_root TEXT,
+            git_branch TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            cwd TEXT NOT NULL,
+            parent_session_id TEXT,
+            title TEXT NOT NULL,
+            driver TEXT NOT NULL,
+            cli_name TEXT,
+            driver_session_id TEXT,
+            profile_name TEXT,
+            state TEXT NOT NULL,
+            pid INTEGER,
+            next_event_seq INTEGER NOT NULL DEFAULT 1,
+            earliest_event_seq INTEGER NOT NULL DEFAULT 1,
+            next_byte_offset INTEGER NOT NULL DEFAULT 0,
+            earliest_byte_offset INTEGER NOT NULL DEFAULT 0,
+            last_exit_code INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO workspaces VALUES ('ws_legacy', '/tmp/legacy', 'directory', NULL, NULL, '2026-01-01T00:00:00Z');
+        INSERT INTO sessions VALUES (
+            'thr_legacy001', 'ws_legacy', '/tmp/legacy', NULL, 'legacy-session',
+            'claude_json', 'claude', NULL, NULL, 'idle', NULL, 1, 1, 0, 0, NULL,
+            '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+        );",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = BrokerStore::open(&state_dir, 1024 * 1024).unwrap();
+    let migrated = store.get_session("thr_legacy001").unwrap().unwrap();
+    assert_eq!(migrated.title, "legacy-session");
+    assert_eq!(migrated.ui_bind, UiBindState::Unbound);
+    let legacy = LegacyThreadRecord::from(&migrated);
+    assert!(!legacy.ui_bound);
+    assert!(!legacy.defer_ui);
+
+    let pending = store
+        .update_session_ui_bind("thr_legacy001", UiBindState::Pending)
+        .unwrap();
+    assert_eq!(pending.ui_bind, UiBindState::Pending);
+    assert_eq!(pending.ui_bind.badge(), "defer");
+    let legacy_pending = LegacyThreadRecord::from(&pending);
+    assert!(!legacy_pending.ui_bound);
+    assert!(legacy_pending.defer_ui);
+    assert_eq!(store.list_pending_ui_sessions().unwrap().len(), 1);
+
+    store
+        .update_session_state("thr_legacy001", SessionState::Stopped, None, Some(0))
+        .unwrap();
+    assert!(
+        store.list_pending_ui_sessions().unwrap().is_empty(),
+        "stopped sessions must not be returned for background auto-bind"
+    );
+
+    let bound = store
+        .update_session_ui_bind("thr_legacy001", UiBindState::Bound)
+        .unwrap();
+    assert_eq!(bound.ui_bind.badge(), "ui");
+    let legacy_bound = LegacyThreadRecord::from(&bound);
+    assert!(legacy_bound.ui_bound);
+    assert!(!legacy_bound.defer_ui);
+
+    drop(store);
+    let reopened = BrokerStore::open(&state_dir, 1024 * 1024).unwrap();
+    assert_eq!(
+        reopened
+            .get_session("thr_legacy001")
+            .unwrap()
+            .unwrap()
+            .ui_bind,
+        UiBindState::Bound
+    );
+}

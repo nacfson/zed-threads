@@ -298,3 +298,455 @@ fn test_jsonc_merge_and_unmerge_settings_and_index() {
     assert!(after.get("agent").is_none());
     assert_eq!(after["theme"], "One Dark");
 }
+
+#[test]
+fn test_shell_quote_posix_and_bind_gate_rules() {
+    use zed_threads_broker::zed::config::shell_quote_posix;
+    use zed_threads_broker::zed::desktop::{
+        evaluate_bind_gate, BindGate, DesktopSnapshot, FocusedApp, InjectorCapability, SkipReason,
+    };
+
+    assert_eq!(shell_quote_posix("/opt/bin/zed"), "'/opt/bin/zed'");
+    assert_eq!(
+        shell_quote_posix("/tmp/it's a path"),
+        "'/tmp/it'\\''s a path'"
+    );
+
+    let ready_snap = DesktopSnapshot {
+        platform: "linux".into(),
+        zed_running: true,
+        focused_app: FocusedApp::Zed,
+        screen_locked: false,
+        idle_ms: Some(1200),
+    };
+    let ok_cap = InjectorCapability {
+        can_inject: true,
+        mechanism: "uinput".into(),
+        detail: None,
+    };
+
+    assert_eq!(
+        evaluate_bind_gate(&ready_snap, &ok_cap, 800, false),
+        BindGate::Ready
+    );
+
+    let mut not_running = ready_snap.clone();
+    not_running.zed_running = false;
+    assert_eq!(
+        evaluate_bind_gate(&not_running, &ok_cap, 800, false),
+        BindGate::Skip(SkipReason::ZedNotRunning)
+    );
+
+    let mut other_app = ready_snap.clone();
+    other_app.focused_app = FocusedApp::Other("Firefox".into());
+    assert_eq!(
+        evaluate_bind_gate(&other_app, &ok_cap, 800, false),
+        BindGate::Skip(SkipReason::FocusNotZed)
+    );
+
+    let mut unknown_app = ready_snap.clone();
+    unknown_app.focused_app = FocusedApp::Unknown;
+    assert_eq!(
+        evaluate_bind_gate(&unknown_app, &ok_cap, 800, false),
+        BindGate::Skip(SkipReason::FocusNotZed)
+    );
+
+    let mut locked = ready_snap.clone();
+    locked.screen_locked = true;
+    assert_eq!(
+        evaluate_bind_gate(&locked, &ok_cap, 800, false),
+        BindGate::Skip(SkipReason::ScreenLocked)
+    );
+
+    let mut typing = ready_snap.clone();
+    typing.idle_ms = Some(200);
+    assert_eq!(
+        evaluate_bind_gate(&typing, &ok_cap, 800, false),
+        BindGate::Skip(SkipReason::UserActive)
+    );
+    assert_eq!(
+        evaluate_bind_gate(&typing, &ok_cap, 800, true),
+        BindGate::Ready
+    );
+
+    let no_cap = InjectorCapability {
+        can_inject: false,
+        mechanism: "none".into(),
+        detail: Some("no uinput".into()),
+    };
+    assert_eq!(
+        evaluate_bind_gate(&ready_snap, &no_cap, 800, false),
+        BindGate::Skip(SkipReason::CannotInjectKeys)
+    );
+}
+
+#[tokio::test]
+async fn test_ui_binder_deferred_lifecycle_no_hijack_and_backoff() {
+    use chrono::Utc;
+    use futures_util::future::BoxFuture;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zed_threads_broker::core::model::{
+        new_session_id, DriverKind, Session, SessionState, UiBindState,
+    };
+    use zed_threads_broker::core::store::BrokerStore;
+    use zed_threads_broker::core::workspace::WorkspaceManager;
+    use zed_threads_broker::zed::binder::{
+        BindAttemptOutcome, BindWatchConfig, OpenOutcome, OpenPolicy, UiBinder,
+    };
+    use zed_threads_broker::zed::desktop::{
+        DesktopProbe, DesktopSnapshot, FocusedApp, InjectorCapability, KeyInjector, SkipReason,
+    };
+
+    struct MockProbe(Mutex<DesktopSnapshot>);
+    impl DesktopProbe for MockProbe {
+        fn snapshot(&self) -> BoxFuture<'_, DesktopSnapshot> {
+            let snap = self.0.lock().unwrap().clone();
+            Box::pin(async move { snap })
+        }
+    }
+
+    type ChordHook = Box<dyn Fn() + Send + Sync>;
+    struct MockInjector {
+        can_inject: bool,
+        calls: AtomicUsize,
+        on_chord: Mutex<Option<ChordHook>>,
+    }
+    impl KeyInjector for MockInjector {
+        fn capability(&self) -> BoxFuture<'_, InjectorCapability> {
+            let can = self.can_inject;
+            Box::pin(async move {
+                InjectorCapability {
+                    can_inject: can,
+                    mechanism: "mock".into(),
+                    detail: None,
+                }
+            })
+        }
+        fn send_new_terminal_chord(&self) -> BoxFuture<'_, zed_threads_broker::core::model::Result<()>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(cb) = self.on_chord.lock().unwrap().as_ref() {
+                cb();
+            }
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws_a = tmp.path().join("repo-a");
+    let ws_b = tmp.path().join("repo-b");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+
+    let store = BrokerStore::open(&tmp.path().join("state"), 1024 * 1024).unwrap();
+    let ws_mgr = WorkspaceManager::new(store.clone(), vec![]);
+    let rec_a = ws_mgr.register_directory(&ws_a).unwrap();
+    let rec_b = ws_mgr.register_directory(&ws_b).unwrap();
+
+    let make_pending = |ws_id: &str, cwd: &PathBuf, title: &str| {
+        let now = Utc::now();
+        let s = Session {
+            session_id: new_session_id(),
+            workspace_id: ws_id.to_string(),
+            cwd: cwd.clone(),
+            parent_session_id: None,
+            title: title.to_string(),
+            driver: DriverKind::PtyShell,
+            cli_name: None,
+            driver_session_id: None,
+            profile_name: None,
+            state: SessionState::Idle,
+            ui_bind: UiBindState::Pending,
+            capabilities: DriverKind::PtyShell.capabilities(),
+            pid: None,
+            next_event_seq: 1,
+            earliest_event_seq: 1,
+            next_byte_offset: 0,
+            earliest_byte_offset: 0,
+            last_exit_code: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_session(&s).unwrap();
+        s
+    };
+
+    let s1 = make_pending(&rec_a.workspace_id, &rec_a.root_path, "first");
+
+    let probe = Arc::new(MockProbe(Mutex::new(DesktopSnapshot {
+        platform: "linux".into(),
+        zed_running: true,
+        focused_app: FocusedApp::Other("Browser".into()),
+        screen_locked: false,
+        idle_ms: Some(1500),
+    })));
+    let injector = Arc::new(MockInjector {
+        can_inject: true,
+        calls: AtomicUsize::new(0),
+        on_chord: Mutex::new(None),
+    });
+
+    let cfg = BindWatchConfig {
+        enabled: true,
+        idle_floor_ms: 800,
+        poll_interval_ms: 50,
+        claim_timeout_ms: 120,
+        ticket_ttl_extra_ms: 500,
+        backoff_base_secs: 60,
+        backoff_max_secs: 60,
+    };
+    let binder = UiBinder::new(store.clone(), probe.clone(), injector.clone(), cfg);
+
+    // Manual terminal-init with no active ticket must NEVER hijack pending sessions.
+    let manual = binder.claim_terminal_init(&ws_a);
+    assert!(!manual.claimed);
+    assert_eq!(
+        store.get_session(&s1.session_id).unwrap().unwrap().ui_bind,
+        UiBindState::Pending
+    );
+
+    assert_eq!(
+        binder.defer_bind_once().await,
+        BindAttemptOutcome::Skipped {
+            reason: SkipReason::FocusNotZed
+        }
+    );
+    assert_eq!(injector.calls.load(Ordering::SeqCst), 0);
+
+    // Zed focused but user actively typing -> skipped.
+    {
+        let mut p = probe.0.lock().unwrap();
+        p.focused_app = FocusedApp::Zed;
+        p.idle_ms = Some(100);
+    }
+    assert_eq!(
+        binder.defer_bind_once().await,
+        BindAttemptOutcome::Skipped {
+            reason: SkipReason::UserActive
+        }
+    );
+
+    // Zed focused and idle, but terminal never claims -> timeout enters backoff and cleans ticket.
+    probe.0.lock().unwrap().idle_ms = Some(1500);
+    assert_eq!(
+        binder.defer_bind_once().await,
+        BindAttemptOutcome::BackoffWait {
+            session_id: s1.session_id.clone(),
+            attempts: 1
+        }
+    );
+    assert_eq!(injector.calls.load(Ordering::SeqCst), 1);
+    assert!(!binder.claim_terminal_init(&ws_a).claimed);
+    assert_eq!(
+        binder.defer_bind_once().await,
+        BindAttemptOutcome::Skipped {
+            reason: SkipReason::AllInBackoff
+        }
+    );
+
+    // Wire injector to simulate Zed's terminal-init claiming the ticket.
+    {
+        let b = binder.clone();
+        let cwd = ws_a.clone();
+        *injector.on_chord.lock().unwrap() = Some(Box::new(move || {
+            let outcome = b.claim_terminal_init(&cwd);
+            assert!(outcome.claimed);
+        }));
+    }
+
+    // Explicit FocusSafeNow open resets backoff and bypasses the idle floor while Zed is focused.
+    probe.0.lock().unwrap().idle_ms = Some(50);
+    let opened = binder
+        .open_session(&s1.session_id, OpenPolicy::FocusSafeNow)
+        .await
+        .unwrap();
+    assert_eq!(
+        opened,
+        OpenOutcome::Bound {
+            session_id: s1.session_id.clone()
+        }
+    );
+    assert_eq!(
+        store.get_session(&s1.session_id).unwrap().unwrap().ui_bind,
+        UiBindState::Bound
+    );
+
+    // Bound session stays bound (no re-open loop after Ctrl-] detach).
+    probe.0.lock().unwrap().idle_ms = Some(2000);
+    assert_eq!(
+        binder.defer_bind_once().await,
+        BindAttemptOutcome::Skipped {
+            reason: SkipReason::NoCandidate
+        }
+    );
+
+    // Second session bound via mark_bound (simulating GET /sessions/{id}/attach?bind=1).
+    let s2 = make_pending(&rec_b.workspace_id, &rec_b.root_path, "second");
+    binder.mark_bound(&s2.session_id);
+    assert_eq!(
+        store.get_session(&s2.session_id).unwrap().unwrap().ui_bind,
+        UiBindState::Bound
+    );
+    assert_eq!(
+        binder.defer_bind_once().await,
+        BindAttemptOutcome::Skipped {
+            reason: SkipReason::NoCandidate
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_ui_binder_cross_session_cwd_matching_and_no_backoff_penalty() {
+    use chrono::Utc;
+    use futures_util::future::BoxFuture;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use zed_threads_broker::core::model::{
+        new_session_id, DriverKind, Session, SessionState, UiBindState,
+    };
+    use zed_threads_broker::core::store::BrokerStore;
+    use zed_threads_broker::core::workspace::WorkspaceManager;
+    use zed_threads_broker::zed::binder::{BindAttemptOutcome, BindWatchConfig, UiBinder};
+    use zed_threads_broker::zed::desktop::{
+        DesktopProbe, DesktopSnapshot, FocusedApp, InjectorCapability, KeyInjector,
+    };
+
+    struct ReadyProbe;
+    impl DesktopProbe for ReadyProbe {
+        fn snapshot(&self) -> BoxFuture<'_, DesktopSnapshot> {
+            Box::pin(async {
+                DesktopSnapshot {
+                    platform: "linux".into(),
+                    zed_running: true,
+                    focused_app: FocusedApp::Zed,
+                    screen_locked: false,
+                    idle_ms: Some(1500),
+                }
+            })
+        }
+    }
+
+    type Hook = Box<dyn Fn() + Send + Sync>;
+    struct HookInjector(Mutex<Option<Hook>>);
+    impl KeyInjector for HookInjector {
+        fn capability(&self) -> BoxFuture<'_, InjectorCapability> {
+            Box::pin(async {
+                InjectorCapability {
+                    can_inject: true,
+                    mechanism: "mock".into(),
+                    detail: None,
+                }
+            })
+        }
+        fn send_new_terminal_chord(
+            &self,
+        ) -> BoxFuture<'_, zed_threads_broker::core::model::Result<()>> {
+            if let Some(cb) = self.0.lock().unwrap().as_ref() {
+                cb();
+            }
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    let nested = root.join("packages").join("app");
+    let unrelated = tmp.path().join("other");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&unrelated).unwrap();
+
+    let store = BrokerStore::open(&tmp.path().join("state"), 1024 * 1024).unwrap();
+    let ws_mgr = WorkspaceManager::new(store.clone(), vec![]);
+    let ws_root = ws_mgr.register_directory(&root).unwrap();
+    let ws_nested = ws_mgr.register_directory(&nested).unwrap();
+
+    let insert_pending = |ws_id: &str, cwd: &PathBuf, title: &str| {
+        let now = Utc::now();
+        let s = Session {
+            session_id: new_session_id(),
+            workspace_id: ws_id.to_string(),
+            cwd: cwd.clone(),
+            parent_session_id: None,
+            title: title.to_string(),
+            driver: DriverKind::PtyShell,
+            cli_name: None,
+            driver_session_id: None,
+            profile_name: None,
+            state: SessionState::Idle,
+            ui_bind: UiBindState::Pending,
+            capabilities: DriverKind::PtyShell.capabilities(),
+            pid: None,
+            next_event_seq: 1,
+            earliest_event_seq: 1,
+            next_byte_offset: 0,
+            earliest_byte_offset: 0,
+            last_exit_code: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_session(&s).unwrap();
+        s
+    };
+
+    let s1 = insert_pending(&ws_root.workspace_id, &ws_root.root_path, "root-session");
+    let s2 = insert_pending(&ws_nested.workspace_id, &ws_nested.root_path, "nested-session");
+
+    let injector = Arc::new(HookInjector(Mutex::new(None)));
+    let binder = UiBinder::new(
+        store.clone(),
+        Arc::new(ReadyProbe),
+        injector.clone(),
+        BindWatchConfig {
+            enabled: true,
+            idle_floor_ms: 800,
+            poll_interval_ms: 50,
+            claim_timeout_ms: 500,
+            ticket_ttl_extra_ms: 2000,
+            backoff_base_secs: 60,
+            backoff_max_secs: 60,
+        },
+    );
+
+    // During S1's trigger, S2 becomes bound via mark_bound (cross-session wakeup).
+    // S1 must NOT receive backoff penalty and must bind on the very next defer_bind_once.
+    {
+        let b = binder.clone();
+        let s2_id = s2.session_id.clone();
+        *injector.0.lock().unwrap() = Some(Box::new(move || {
+            b.mark_bound(&s2_id);
+        }));
+    }
+    let first = binder.defer_bind_once().await;
+    assert_eq!(
+        first,
+        BindAttemptOutcome::Bound {
+            session_id: s2.session_id.clone()
+        }
+    );
+    assert_eq!(
+        store.get_session(&s1.session_id).unwrap().unwrap().ui_bind,
+        UiBindState::Pending
+    );
+
+    // Next tick immediately binds S1 via FIFO fallback from an unrelated cwd (no backoff delay).
+    {
+        let b = binder.clone();
+        let cwd = unrelated.clone();
+        *injector.0.lock().unwrap() = Some(Box::new(move || {
+            let claimed = b.claim_terminal_init(&cwd);
+            assert!(claimed.claimed);
+        }));
+    }
+    let second = binder.defer_bind_once().await;
+    assert_eq!(
+        second,
+        BindAttemptOutcome::Bound {
+            session_id: s1.session_id.clone()
+        }
+    );
+    assert_eq!(
+        store.get_session(&s1.session_id).unwrap().unwrap().ui_bind,
+        UiBindState::Bound
+    );
+}

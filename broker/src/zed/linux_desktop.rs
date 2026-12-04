@@ -250,7 +250,7 @@ impl LinuxDesktopProbe {
         });
         let results = join_all(probes).await;
 
-        for found in results.into_iter().flatten() {
+        if let Some(found) = results.into_iter().flatten().next() {
             return found;
         }
 

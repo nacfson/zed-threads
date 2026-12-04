@@ -934,3 +934,269 @@ sleep 30
     std::env::remove_var("ZED_THREADS_AGY_BIN");
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_ui_claim_auth_attach_bind_and_terminal_init_cli() {
+    use futures_util::future::BoxFuture;
+    use std::sync::Arc;
+    use zed_threads_broker::core::model::UiBindState;
+    use zed_threads_broker::zed::binder::BindWatchConfig;
+    use zed_threads_broker::zed::desktop::{
+        DesktopProbe, DesktopSnapshot, FocusedApp, InjectorCapability, KeyInjector,
+    };
+
+    // Fast-fail when no daemon is running: must print `:` with exit 0 and NOT auto-start a daemon.
+    let empty_tmp = TempDir::new().unwrap();
+    let empty_state = empty_tmp.path().join("no-daemon-state");
+    let t0 = Instant::now();
+    let no_daemon = Command::new(broker_bin())
+        .arg("--state-dir")
+        .arg(&empty_state)
+        .arg("terminal-init")
+        .output()
+        .unwrap();
+    assert!(no_daemon.status.success());
+    assert_eq!(String::from_utf8_lossy(&no_daemon.stdout).trim(), ":");
+    assert!(!empty_state.join("daemon.json").exists());
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Local `zed-thread focus --json` works without a daemon and prints valid JSON.
+    let focus_out = Command::new(broker_bin())
+        .arg("--state-dir")
+        .arg(&empty_state)
+        .arg("--json")
+        .arg("focus")
+        .output()
+        .unwrap();
+    assert!(focus_out.status.success());
+    let focus_val: Value = serde_json::from_slice(&focus_out.stdout).unwrap();
+    assert!(focus_val.get("snapshot").is_some());
+    assert!(focus_val.get("capability").is_some());
+    assert!(focus_val.get("gate").is_some());
+    assert!(!empty_state.join("daemon.json").exists());
+
+    // Start a test server with a mock probe + injector that spawns `zed-thread terminal-init`.
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let ws_dir = tmp.path().join("ws");
+    let fake_home = tmp.path().join("home");
+    let fake_launcher = fake_home.join("bin").join("zed-threads-launch");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(fake_launcher.parent().unwrap()).unwrap();
+    fs::write(&fake_launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+    struct ReadyProbe;
+    impl DesktopProbe for ReadyProbe {
+        fn snapshot(&self) -> BoxFuture<'_, DesktopSnapshot> {
+            Box::pin(async {
+                DesktopSnapshot {
+                    platform: "linux".into(),
+                    zed_running: true,
+                    focused_app: FocusedApp::Zed,
+                    screen_locked: false,
+                    idle_ms: Some(1500),
+                }
+            })
+        }
+    }
+
+    struct TerminalInitInjector {
+        state_dir: PathBuf,
+        cwd: PathBuf,
+        fake_home: PathBuf,
+        captured: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl KeyInjector for TerminalInitInjector {
+        fn capability(&self) -> BoxFuture<'_, InjectorCapability> {
+            Box::pin(async {
+                InjectorCapability {
+                    can_inject: true,
+                    mechanism: "mock".into(),
+                    detail: None,
+                }
+            })
+        }
+        fn send_new_terminal_chord(
+            &self,
+        ) -> BoxFuture<'_, zed_threads_broker::core::model::Result<()>> {
+            let state_dir = self.state_dir.clone();
+            let cwd = self.cwd.clone();
+            let fake_home = self.fake_home.clone();
+            let captured = self.captured.clone();
+            Box::pin(async move {
+                let out = tokio::task::spawn_blocking(move || {
+                    Command::new(broker_bin())
+                        .arg("--state-dir")
+                        .arg(&state_dir)
+                        .arg("terminal-init")
+                        .current_dir(&cwd)
+                        .env("ZED_THREADS_HOME", &fake_home)
+                        .output()
+                        .unwrap()
+                })
+                .await
+                .unwrap();
+                assert!(out.status.success());
+                *captured.lock().unwrap() =
+                    Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                Ok(())
+            })
+        }
+    }
+
+    let captured_init = Arc::new(std::sync::Mutex::new(None));
+    let runtime = BrokerRuntime::open_with_ui(
+        &state_dir,
+        None,
+        Arc::new(ReadyProbe),
+        Arc::new(TerminalInitInjector {
+            state_dir: state_dir.clone(),
+            cwd: ws_dir.clone(),
+            fake_home: fake_home.clone(),
+            captured: captured_init.clone(),
+        }),
+        BindWatchConfig {
+            enabled: true,
+            idle_floor_ms: 800,
+            poll_interval_ms: 100,
+            claim_timeout_ms: 2000,
+            ticket_ttl_extra_ms: 5000,
+            backoff_base_secs: 3,
+            backoff_max_secs: 30,
+        },
+    )
+    .unwrap();
+    let token = ensure_persisted_token(&state_dir).unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    fs::write(
+        state_dir.join("daemon.json"),
+        serde_json::to_string_pretty(&json!({
+            "pid": std::process::id(),
+            "bind_url": base_url,
+            "started_at": chrono::Utc::now().to_rfc3339(),
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let auth = AuthState::new(state_dir.clone(), port, token.clone());
+    let router = build_router(runtime.clone(), auth);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // /ui/claim enforces bearer token, Origin, and Host guards.
+    let unauth = client
+        .post(format!("{base_url}/ui/claim"))
+        .json(&json!({ "cwd": ws_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let bad_origin = client
+        .post(format!("{base_url}/ui/claim"))
+        .bearer_auth(&token)
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "cwd": ws_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), 403);
+
+    // Create default session -> Pending; create `--no-open` session -> Unbound.
+    let s1_val: Value = client
+        .post(format!("{base_url}/api/tool/session_create"))
+        .bearer_auth(&token)
+        .json(&json!({ "arguments": { "cwd": ws_dir, "backend": "shell" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid1 = s1_val["session"]["session_id"].as_str().unwrap().to_string();
+    assert_eq!(s1_val["session"]["ui_bind"], "pending");
+
+    let s2_val: Value = client
+        .post(format!("{base_url}/api/tool/session_create"))
+        .bearer_auth(&token)
+        .json(&json!({ "arguments": { "cwd": ws_dir, "backend": "shell", "no_open": true } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = s2_val["session"]["session_id"].as_str().unwrap().to_string();
+    assert_eq!(s2_val["session"]["ui_bind"], "unbound");
+
+    // Manual /ui/claim without an active trigger ticket returns claimed: false.
+    let manual_claim: Value = client
+        .post(format!("{base_url}/ui/claim"))
+        .bearer_auth(&token)
+        .json(&json!({ "cwd": ws_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manual_claim["ok"], true);
+    assert_eq!(manual_claim["claimed"], false);
+
+    // Calling session_open triggers the injector -> `terminal-init` claims the ticket and emits POSIX-quoted `exec`.
+    let open_res: Value = client
+        .post(format!("{base_url}/api/tool/session_open"))
+        .bearer_auth(&token)
+        .json(&json!({ "arguments": { "session_id": sid1, "defer": false } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(open_res["ok"], true);
+    assert_eq!(open_res["open"]["status"], "bound");
+    assert_eq!(
+        runtime.core.store.get_session(&sid1).unwrap().unwrap().ui_bind,
+        UiBindState::Bound
+    );
+    let emitted = captured_init
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("terminal-init output");
+    let expected = format!(
+        "exec '{}' --state-dir '{}' attach '{}'",
+        fake_launcher.display(),
+        state_dir.display(),
+        sid1
+    );
+    assert_eq!(emitted, expected);
+
+    // Direct attach with `?bind=1` marks session as Bound in SQLite.
+    let attach_resp = client
+        .get(format!("{base_url}/sessions/{sid2}/attach?from_seq=1&bind=1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(attach_resp.status(), 200);
+    assert_eq!(
+        runtime.core.store.get_session(&sid2).unwrap().unwrap().ui_bind,
+        UiBindState::Bound
+    );
+
+    runtime.delete_session_unchecked(&sid1, true).unwrap();
+    runtime.delete_session_unchecked(&sid2, true).unwrap();
+    server_handle.abort();
+}

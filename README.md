@@ -7,7 +7,7 @@ Local broker daemon, MCP server, Zed extension, and CLI for running background c
 - **Single Rust binary (`zed-thread`)**: runs the local background broker daemon, the `zed` CLI passthrough shim (via symlink `zed -> zed-thread`), the `stdio` MCP proxy for Zed's extension, and local management commands.
 - **No `tmux`, no Python, no ACP**: runs structured JSON streaming CLIs (`claude`, `codex`, `opencode`) directly and uses an embedded PTY (`portable-pty`) for interactive shells and non-probing TUIs.
   - **PTY driver limits**: the PTY driver is a raw byte relay, not a full terminal emulator. Interactive shells and standard TUIs (`nvim`, `top`) work, but TUIs that block waiting for terminal query replies (such as DA2 `ESC[>c`) will hang in the PTY driver and require a structured JSON CLI driver instead.
-- **Zero focus stealing**: background session creation, prompting, and worktree management never invoke `zed <path>`, `zed://`, `/dev/uinput`, or Accessibility APIs. You pull a session into any Zed Terminal Thread on demand with `zed thread attach <id>`.
+- **Focus-safe deferred auto-bind**: new sessions default to deferred UI binding (`ui_bind = pending`) and never invoke `zed <path>` or steal desktop focus. A background watcher inside the daemon waits until Zed is running, focused, unlocked, and idle (default `800ms`), then triggers `Ctrl+Alt+Shift+T` (`agent::NewTerminalThread`) and binds the new Terminal Thread via an ephemeral one-shot `terminal-init` claim ticket so manually opened terminals are never hijacked. Pass `--no-open` (or `open: false` / `ZED_THREADS_NO_OPEN=1`) to skip auto-binding, or pull any session manually with `zed thread attach <id>`.
 - **Local-only security & approvals**: the daemon listens only on `127.0.0.1:<port>` (default `17321`) with a single owner-only password file (`broker.token`, `0600`) and `Host`/`Origin` checks. Remote agents (such as Hermes) connect over your own encrypted tunnel (dev-tunnel, Tailscale Serve, or SSH port-forward). Risky actions (`session.delete`, `workspace.remove_worktree`) pause with `pending_approval` and can **only** be allowed, rejected, or revised from your local terminal — never over HTTP/MCP.
 
 ## Install
@@ -20,7 +20,7 @@ cd zed-threads
 ./install.sh
 ```
 
-`install.sh` builds `broker/Cargo.toml` in release mode, installs `zed-thread`, `zed` (symlink), and `zed-threads-launch` into `~/.local/share/zed-threads/bin`, links `zed` and `zed-thread` into `~/.local/bin`, installs the Zed WASM extension, and registers `context_servers.zed-threads` in Zed's `settings.json` without restarting a running Zed window (pass `--restart-zed` to opt in).
+`install.sh` builds `broker/Cargo.toml` in release mode, installs `zed-thread`, `zed` (symlink), and `zed-threads-launch` into `~/.local/share/zed-threads/bin`, links `zed` and `zed-thread` into `~/.local/bin`, installs the Zed WASM extension, and registers `context_servers.zed-threads`, `agent.terminal_init_command`, and the `ctrl-alt-shift-t` -> `agent::NewTerminalThread` keybinding in Zed's `settings.json` / `keymap.json` without restarting a running Zed window (pass `--restart-zed` to opt in).
 
 Ensure `~/.local/bin` precedes system Zed binaries on `PATH`. On Flatpak Zed hosts, [bin/zed-threads-launch](bin/zed-threads-launch) automatically crosses to the host via `flatpak-spawn --host`.
 
@@ -52,8 +52,18 @@ Any `zed` invocation other than `zed thread ...` or `zed threads ...` passes str
 zed-thread workspace create --git-worktree --repo-path ~/Projects/my-repo --branch-slug feat-fix
 zed-thread workspace list
 
-# Create a background agent session (zero focus stealing)
+# Create a background agent session (focus-safe deferred auto-bind by default; pass --no-open to skip)
 SID=$(zed thread create -b claude -C ~/Projects/my-repo -t "fix-bug")
+BG=$(zed thread create -b shell -C ~/Projects/my-repo --no-open)
+
+# Open a session in a Zed Terminal Thread (focus-safe by default; --defer queues for watcher; --now activates Zed locally)
+zed thread open "$SID"
+zed thread open "$SID" --defer
+zed thread open "$SID" --now
+
+# Diagnose desktop focus, lock, idle time, and shortcut injection readiness (local, no daemon needed)
+zed thread focus
+zed thread focus --json
 
 # Create a shell session and run an initial command
 SH=$(zed thread create -b shell -C ~/Projects/my-repo --wait -p "cargo test")
@@ -91,8 +101,8 @@ Supported backends: `claude`, `codex`, `opencode`, `agy`, and `shell`. Every spa
 
 - **MCP tools** (exposed via `http://127.0.0.1:17321/mcp` and Zed's `stdio` proxy):
   - Workspaces: `workspace_create`, `workspace_list`, `workspace_remove`
-  - Sessions & turns: `session_create`, `session_list`, `session_status`, `session_delete`, `turn_send`, `turn_steer`, `turn_interrupt`, `events_read`, `approvals_list`
-  - Legacy aliases: `thread_create`, `thread_list`, `thread_send`, `thread_logs`, `thread_delete`
+  - Sessions & turns: `session_create`, `session_list`, `session_status`, `session_open`, `session_delete`, `turn_send`, `turn_steer`, `turn_interrupt`, `events_read`, `approval_list`
+  - Legacy aliases: `thread_create`, `thread_list`, `thread_open`, `thread_send`, `thread_logs`, `thread_delete`
   - `approval_resolve` is intentionally **not** exposed as an MCP tool or HTTP endpoint.
 - **Slash command (`/threads`)**: quick access to `ls`, `create`, `send`, `logs`, `attach` (snapshot), `approvals`, and `delete` inside Zed's Agent Panel.
 
