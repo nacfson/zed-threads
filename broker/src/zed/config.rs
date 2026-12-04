@@ -7,6 +7,14 @@ use std::path::Path;
 const KEYBIND_COMBO: &str = "ctrl-alt-shift-t";
 const KEYBIND_ACTION: &str = "agent::NewTerminalThread";
 
+pub fn shell_quote_posix(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+pub fn terminal_init_command_for(launcher_path: &str) -> String {
+    format!("eval \"$({} terminal-init)\"", shell_quote_posix(launcher_path))
+}
+
 pub fn load_jsonc(path: &Path) -> Result<Value> {
     if !path.exists() {
         return Ok(Value::Object(Map::new()));
@@ -46,8 +54,8 @@ fn strip_legacy_agent_servers(root: &mut Map<String, Value>) -> bool {
     changed
 }
 
-/// Merge `context_servers["zed-threads"]` into Zed `settings.json` (JSONC-safe)
-/// and clean up legacy synthetic-input `agent.terminal_init_command` / `agent_servers`.
+/// Merge `context_servers["zed-threads"]` and `agent.terminal_init_command` into Zed `settings.json`
+/// (JSONC-safe), stripping legacy `agent_servers`.
 pub fn merge_zed_settings(path: &Path, launcher_path: &str, backup: bool) -> Result<Value> {
     let parsed = load_jsonc(path)?;
     let mut root = match parsed {
@@ -69,19 +77,17 @@ pub fn merge_zed_settings(path: &Path, launcher_path: &str, backup: bool) -> Res
 
     strip_legacy_agent_servers(&mut root);
 
-    // Clean up legacy terminal_init_command from earlier focus-hack versions.
-    if let Some(Value::Object(agent)) = root.get_mut("agent") {
-        let is_legacy_init = agent
-            .get("terminal_init_command")
-            .and_then(Value::as_str)
-            .map(|s| s.contains("zed-threads-launch"))
-            .unwrap_or(false);
-        if is_legacy_init {
-            agent.remove("terminal_init_command");
-        }
-        if agent.is_empty() {
-            root.remove("agent");
-        }
+    let agent = root
+        .entry("agent")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !agent.is_object() {
+        *agent = Value::Object(Map::new());
+    }
+    if let Value::Object(map) = agent {
+        map.insert(
+            "terminal_init_command".to_string(),
+            Value::String(terminal_init_command_for(launcher_path)),
+        );
     }
 
     let ctx_servers = root
@@ -150,7 +156,71 @@ pub fn unmerge_zed_settings(path: &Path) -> Result<bool> {
     Ok(changed)
 }
 
-/// Remove legacy `ctrl-alt-shift-t` synthetic-input binding from Zed `keymap.json`.
+fn is_legacy_external_agent_binding(val: &Value) -> bool {
+    match val {
+        Value::Array(arr) => {
+            arr.first().and_then(Value::as_str) == Some("agent::NewExternalAgentThread")
+                && arr
+                    .get(1)
+                    .and_then(|v| v.get("agent"))
+                    .and_then(Value::as_str)
+                    == Some("zed-threads")
+        }
+        _ => false,
+    }
+}
+
+/// Idempotently ensure `ctrl-alt-shift-t` -> `agent::NewTerminalThread` exists in Zed `keymap.json`.
+pub fn merge_zed_keymap(path: &Path) -> Result<Value> {
+    let parsed = if path.exists() {
+        load_jsonc(path)?
+    } else {
+        Value::Array(Vec::new())
+    };
+    let mut entries = match parsed {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+
+    let mut found = false;
+    for item in &mut entries {
+        if let Value::Object(obj) = item {
+            if let Some(Value::Object(bindings)) = obj.get_mut("bindings") {
+                if let Some(existing) = bindings.get(KEYBIND_COMBO) {
+                    if existing.as_str() == Some(KEYBIND_ACTION) {
+                        found = true;
+                        break;
+                    }
+                    if is_legacy_external_agent_binding(existing) {
+                        bindings.insert(
+                            KEYBIND_COMBO.to_string(),
+                            Value::String(KEYBIND_ACTION.to_string()),
+                        );
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        entries.push(json!({
+            "bindings": {
+                KEYBIND_COMBO: KEYBIND_ACTION
+            }
+        }));
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let out = Value::Array(entries);
+    write_pretty_json_atomic(path, &out)?;
+    Ok(out)
+}
+
+/// Remove `ctrl-alt-shift-t` binding installed by zed-threads from Zed `keymap.json`.
 pub fn unmerge_zed_keymap(path: &Path) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
@@ -165,19 +235,12 @@ pub fn unmerge_zed_keymap(path: &Path) -> Result<bool> {
     for item in entries {
         if let Value::Object(mut obj) = item {
             if let Some(Value::Object(bindings)) = obj.get_mut("bindings") {
-                let is_legacy = match bindings.get(KEYBIND_COMBO) {
+                let is_ours = match bindings.get(KEYBIND_COMBO) {
                     Some(Value::String(s)) => s == KEYBIND_ACTION,
-                    Some(Value::Array(arr)) => {
-                        arr.first().and_then(Value::as_str) == Some("agent::NewExternalAgentThread")
-                            && arr
-                                .get(1)
-                                .and_then(|v| v.get("agent"))
-                                .and_then(Value::as_str)
-                                == Some("zed-threads")
-                    }
-                    _ => false,
+                    Some(v) => is_legacy_external_agent_binding(v),
+                    None => false,
                 };
-                if is_legacy {
+                if is_ours {
                     bindings.remove(KEYBIND_COMBO);
                     changed = true;
                     if bindings.is_empty() && obj.len() == 1 {

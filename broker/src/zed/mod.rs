@@ -1,4 +1,10 @@
+pub mod binder;
 pub mod config;
+pub mod desktop;
+#[cfg(target_os = "linux")]
+pub mod linux_desktop;
+#[cfg(target_os = "macos")]
+pub mod macos_desktop;
 pub mod prune;
 pub mod sqlite;
 

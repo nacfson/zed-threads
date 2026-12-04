@@ -3,8 +3,8 @@ use std::fs;
 use tempfile::TempDir;
 use zed_threads_broker::core::model::BrokerError;
 use zed_threads_broker::zed::config::{
-    merge_zed_settings, remove_from_extensions_index, unmerge_zed_keymap, unmerge_zed_settings,
-    update_extensions_index,
+    merge_zed_keymap, merge_zed_settings, remove_from_extensions_index, terminal_init_command_for,
+    unmerge_zed_keymap, unmerge_zed_settings, update_extensions_index,
 };
 use zed_threads_broker::zed::prune::{prune_zed_databases_with_running, PruneOptions};
 use zed_threads_broker::zed::sqlite::{
@@ -246,8 +246,7 @@ fn test_jsonc_merge_and_unmerge_settings_and_index() {
     fs::write(
         &keymap_path,
         r#"[
-  // Legacy synthetic keybinding
-  { "bindings": { "ctrl-alt-shift-t": "agent::NewTerminalThread" } },
+  { "bindings": { "ctrl-alt-shift-t": ["agent::NewExternalAgentThread", { "agent": "zed-threads" }] } },
   { "bindings": { "ctrl-k": "workspace::ToggleLeftDock" } },
 ]
 "#,
@@ -258,14 +257,24 @@ fn test_jsonc_merge_and_unmerge_settings_and_index() {
     assert!(tmp.path().join("settings.json.bak-zed-threads").exists());
     assert_eq!(merged["theme"], "One Dark");
     assert!(merged.get("agent_servers").is_none());
-    assert!(
-        merged.get("agent").is_none(),
-        "legacy terminal_init_command should be stripped"
+    assert_eq!(
+        merged["agent"]["terminal_init_command"],
+        terminal_init_command_for("/opt/bin/zed-threads-launch")
     );
     assert_eq!(
         merged["context_servers"]["zed-threads"]["settings"]["launcher_path"],
         "/opt/bin/zed-threads-launch"
     );
+
+    let merged_km = merge_zed_keymap(&keymap_path).unwrap();
+    let arr = merged_km.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["bindings"]["ctrl-alt-shift-t"], "agent::NewTerminalThread");
+    assert_eq!(arr[1]["bindings"]["ctrl-k"], "workspace::ToggleLeftDock");
+
+    // Merging keymap a second time is idempotent.
+    let merged_km_again = merge_zed_keymap(&keymap_path).unwrap();
+    assert_eq!(merged_km_again.as_array().unwrap().len(), 2);
 
     assert!(unmerge_zed_keymap(&keymap_path).unwrap());
     let km: serde_json::Value =
@@ -286,5 +295,6 @@ fn test_jsonc_merge_and_unmerge_settings_and_index() {
     let after: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert!(after.get("context_servers").is_none());
+    assert!(after.get("agent").is_none());
     assert_eq!(after["theme"], "One Dark");
 }
