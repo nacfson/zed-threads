@@ -104,7 +104,7 @@ pub async fn run_attach(
         return Ok(());
     }
 
-    let url = format!("{base_url}/sessions/{session_id}/attach?from_seq={from_seq}");
+    let url = format!("{base_url}/sessions/{session_id}/attach?from_seq={from_seq}&bind=1");
     let resp = client
         .get(&url)
         .bearer_auth(token)

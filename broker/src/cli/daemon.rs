@@ -143,6 +143,9 @@ pub async fn run_daemon_foreground(
     })?;
 
     let runtime = BrokerRuntime::open(state_dir, bin_dir)?;
+    if let Some(warn) = runtime.ui.startup_capability_warning().await {
+        eprintln!("{warn}");
+    }
     let token = ensure_persisted_token(state_dir)?;
     let desired_port = port_override.unwrap_or(runtime.core.config.port);
 
@@ -167,9 +170,13 @@ pub async fn run_daemon_foreground(
     let auth = AuthState::new(state_dir.to_path_buf(), actual_port, token);
     let router = build_router(runtime.clone(), auth);
 
-    // Background loop: expire overdue pending approvals & execute locally-allowed approvals inside daemon.
     let bg_rt = runtime.clone();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let ui_stop_rx = stop_rx.clone();
+    let ui_binder = runtime.ui.clone();
+    let ui_task = tokio::spawn(async move {
+        ui_binder.run_watch_loop(ui_stop_rx).await;
+    });
     let bg_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         loop {
@@ -198,6 +205,7 @@ pub async fn run_daemon_foreground(
     let serve_res = server.await;
     let _ = stop_tx.send(true);
     let _ = bg_task.await;
+    let _ = ui_task.await;
     runtime.pty.kill_all();
     let _ = fs::remove_file(daemon_info_path(state_dir));
     drop(lock_file);

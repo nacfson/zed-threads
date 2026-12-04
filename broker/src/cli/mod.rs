@@ -5,12 +5,18 @@ pub mod shim;
 use crate::core::env::resolve_state_dir;
 use crate::core::model::{ApprovalStatus, BrokerError, Result};
 use crate::core::store::BrokerStore;
+use crate::core::BrokerCore;
+use crate::drivers::is_executable;
 use crate::mcp::auth::{ensure_persisted_token, rotate_token};
 use crate::mcp::stdio::run_stdio_proxy;
 use crate::mcp::tools::BrokerRuntime;
+use crate::zed::binder::BindWatchConfig;
 use crate::zed::config::{
-    merge_zed_settings, remove_from_extensions_index, unmerge_zed_keymap, unmerge_zed_settings,
-    update_extensions_index,
+    merge_zed_keymap, merge_zed_settings, remove_from_extensions_index, shell_quote_posix,
+    unmerge_zed_keymap, unmerge_zed_settings, update_extensions_index,
+};
+use crate::zed::desktop::{
+    activate_zed_window, default_desktop_probe, default_key_injector, focus_diagnostic, BindGate,
 };
 use crate::zed::prune::{prune_zed_databases, PruneOptions};
 use crate::zed::sqlite::discover_zed_workspaces;
@@ -18,6 +24,7 @@ use crate::zed::{default_zed_config_dirs, default_zed_data_dirs};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -111,17 +118,15 @@ pub enum TopCommand {
     Delete(DeleteArgs),
     /// Offline SQLite cleanup of archived/orphaned Zed threads.
     Prune(PruneArgs),
-
-    // --- Explicitly deprecated focus-stealing legacy commands ---
-    #[command(hide = true)]
+    /// Open a managed session in a Zed Terminal Thread (focus-safe by default; --now activates Zed).
     Open {
-        thread_id: Option<String>,
+        thread_id: String,
         #[arg(long)]
         defer: bool,
-        #[arg(short, long)]
-        prompt: Option<String>,
+        #[arg(long)]
+        now: bool,
     },
-    #[command(hide = true)]
+    /// Diagnose desktop focus, screen lock, idle time, and shortcut injection readiness.
     Focus,
     #[command(name = "terminal-init", hide = true)]
     TerminalInit,
@@ -190,7 +195,16 @@ pub struct SessionCmd {
 pub enum SessionSub {
     Create(CreateArgs),
     List(LsArgs),
-    Status { session_id: String },
+    Status {
+        session_id: String,
+    },
+    Open {
+        session_id: String,
+        #[arg(long)]
+        defer: bool,
+        #[arg(long)]
+        now: bool,
+    },
     Delete(DeleteArgs),
 }
 
@@ -278,15 +292,17 @@ pub struct CreateArgs {
     pub wait: bool,
     #[arg(short = 'o', long)]
     pub print_output: bool,
-    // Accepted as no-ops for backward compatibility under pull-only attach.
-    #[arg(long, hide = true)]
+    /// Queue session for focus-safe deferred Zed Terminal Thread auto-bind (default).
+    #[arg(long)]
     pub open: bool,
-    #[arg(long = "no-open", hide = true)]
+    /// Do not auto-bind this session to a Zed Terminal Thread.
+    #[arg(long = "no-open")]
     pub no_open: bool,
+    /// Accepted for backward compatibility (deferred auto-bind is the default).
+    #[arg(long = "defer")]
+    pub defer_ui: bool,
     #[arg(long = "now", hide = true)]
     pub open_now: bool,
-    #[arg(long = "defer", hide = true)]
-    pub defer_ui: bool,
     #[arg(long = "acp-cmd", hide = true)]
     pub acp_cmd: Option<String>,
 }
@@ -366,10 +382,11 @@ pub async fn run_cli(raw_args: Vec<String>) -> i32 {
             return e.exit_code();
         }
     };
-    let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+    let explicit_state_dir = cli.state_dir.clone();
+    let state_dir = resolve_state_dir(explicit_state_dir.as_deref());
     let json_mode = cli.json;
 
-    match dispatch(cli.command, &state_dir, json_mode).await {
+    match dispatch(cli.command, explicit_state_dir.as_deref(), &state_dir, json_mode).await {
         Ok(code) => code,
         Err(err) => {
             if json_mode {
@@ -386,7 +403,12 @@ pub async fn run_cli(raw_args: Vec<String>) -> i32 {
     }
 }
 
-async fn dispatch(cmd: TopCommand, state_dir: &Path, json_mode: bool) -> Result<i32> {
+async fn dispatch(
+    cmd: TopCommand,
+    explicit_state_dir: Option<&Path>,
+    state_dir: &Path,
+    json_mode: bool,
+) -> Result<i32> {
     match cmd {
         TopCommand::Daemon(d) => {
             if d.stop || matches!(d.sub, Some(DaemonSub::Stop)) {
@@ -479,7 +501,7 @@ async fn dispatch(cmd: TopCommand, state_dir: &Path, json_mode: bool) -> Result<
                 .unwrap_or_else(default_zed_data_dirs);
             for c in &cfg_dirs {
                 merge_zed_settings(&c.join("settings.json"), &launcher_path, true)?;
-                let _ = unmerge_zed_keymap(&c.join("keymap.json"));
+                merge_zed_keymap(&c.join("keymap.json"))?;
             }
             for d in &data_dirs {
                 update_extensions_index(&d.join("extensions/index.json"), &version)?;
@@ -601,7 +623,14 @@ async fn dispatch(cmd: TopCommand, state_dir: &Path, json_mode: bool) -> Result<
         TopCommand::Session(s) => match s.sub {
             SessionSub::Create(args) => handle_create(args, state_dir, json_mode).await,
             SessionSub::List(args) => handle_ls(args, state_dir, json_mode).await,
-            SessionSub::Status { session_id } => handle_status(&session_id, state_dir, json_mode).await,
+            SessionSub::Status { session_id } => {
+                handle_status(&session_id, state_dir, json_mode).await
+            }
+            SessionSub::Open {
+                session_id,
+                defer,
+                now,
+            } => handle_open(&session_id, defer, now, state_dir, json_mode).await,
             SessionSub::Delete(args) => handle_delete(args, state_dir, json_mode).await,
         },
 
@@ -748,24 +777,13 @@ async fn dispatch(cmd: TopCommand, state_dir: &Path, json_mode: bool) -> Result<
             Ok(0)
         }
 
-        // Deprecated focus-stealing commands
-        TopCommand::Open { thread_id, .. } => {
-            let hint = thread_id
-                .map(|id| format!("zed thread attach {id}"))
-                .unwrap_or_else(|| "zed thread attach <id>".to_string());
-            Err(BrokerError::Deprecated(format!(
-                "'zed thread open' is deprecated under zero-focus-stealing pull-only attach; run `{hint}` inside a Zed Terminal Thread instead"
-            )))
-        }
-        TopCommand::Focus => Err(BrokerError::Deprecated(
-            "'zed thread focus' is deprecated; OS focus/Accessibility/uinput probing has been removed"
-                .to_string(),
-        )),
-        TopCommand::TerminalInit => {
-            // Return benign POSIX no-op `:` in case an older Zed settings.json still invokes terminal-init.
-            println!(":");
-            Ok(0)
-        }
+        TopCommand::Open {
+            thread_id,
+            defer,
+            now,
+        } => handle_open(&thread_id, defer, now, state_dir, json_mode).await,
+        TopCommand::Focus => handle_focus(state_dir, json_mode).await,
+        TopCommand::TerminalInit => handle_terminal_init(explicit_state_dir, state_dir).await,
     }
 }
 
@@ -882,22 +900,37 @@ async fn handle_create(args: CreateArgs, state_dir: &Path, json_mode: bool) -> R
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let res = post_tool(
-        &url,
-        &tok,
-        "thread_create",
-        json!({
-            "backend": args.backend,
-            "cwd": cwd,
-            "workspace_id": args.workspace_id,
-            "title": args.title,
-            "profile": args.profile,
-            "prompt": args.prompt,
-            "parent_thread_id": parent,
-            "wait": args.wait,
-        }),
-    )
-    .await?;
+    let env_no_open = std::env::var("ZED_THREADS_NO_OPEN")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let mut payload = json!({
+        "backend": args.backend,
+        "cwd": cwd,
+        "workspace_id": args.workspace_id,
+        "title": args.title,
+        "profile": args.profile,
+        "prompt": args.prompt,
+        "parent_thread_id": parent,
+        "wait": args.wait,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if args.no_open {
+            obj.insert("no_open".into(), Value::Bool(true));
+            obj.insert("open".into(), Value::Bool(false));
+        } else if args.open || args.defer_ui {
+            obj.insert("open".into(), Value::Bool(true));
+        } else if env_no_open {
+            obj.insert("no_open".into(), Value::Bool(true));
+        }
+    }
+
+    let res = post_tool(&url, &tok, "thread_create", payload).await?;
 
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -923,11 +956,19 @@ async fn handle_ls(args: LsArgs, state_dir: &Path, json_mode: bool) -> Result<i3
     } else {
         for row in res["threads"].as_array().into_iter().flatten() {
             let parent = row["parent_thread_id"].as_str().unwrap_or("-");
+            let ui_badge = if row["ui_bound"].as_bool() == Some(true) {
+                "ui"
+            } else if row["defer_ui"].as_bool() == Some(true) {
+                "defer"
+            } else {
+                "-"
+            };
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 row["thread_id"].as_str().unwrap_or(""),
                 row["backend"].as_str().unwrap_or(""),
                 row["state"].as_str().unwrap_or(""),
+                ui_badge,
                 parent,
                 row["cwd"].as_str().unwrap_or(""),
                 row["title"].as_str().unwrap_or(""),
@@ -985,6 +1026,188 @@ async fn handle_delete(args: DeleteArgs, state_dir: &Path, json_mode: bool) -> R
                 }
             }
         }
+    }
+    Ok(0)
+}
+
+async fn handle_open(
+    sid: &str,
+    defer: bool,
+    now: bool,
+    state_dir: &Path,
+    json_mode: bool,
+) -> Result<i32> {
+    let (url, tok) = daemon::ensure_daemon_running(state_dir).await?;
+    if now && !defer {
+        let status = post_tool(&url, &tok, "session_status", json!({ "session_id": sid })).await?;
+        let workspace_hint = status["session"]["cwd"].as_str().map(PathBuf::from);
+        let probe = default_desktop_probe();
+        let injector = default_key_injector();
+        let snapshot = probe.snapshot().await;
+        if !snapshot.focused_app.is_zed() {
+            activate_zed_window(workspace_hint.as_deref(), injector.as_ref()).await?;
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+    }
+
+    let res = post_tool(
+        &url,
+        &tok,
+        "session_open",
+        json!({ "session_id": sid, "defer": defer }),
+    )
+    .await?;
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        let status = res["open"]["status"].as_str().unwrap_or("deferred");
+        if let Some(reason) = res["open"]["reason"].as_str() {
+            println!("{status} {sid} ({reason})");
+        } else {
+            println!("{status} {sid}");
+        }
+    }
+    Ok(0)
+}
+
+async fn handle_focus(state_dir: &Path, json_mode: bool) -> Result<i32> {
+    let cfg = BrokerCore::load_config(state_dir).unwrap_or_default();
+    let watch_cfg = BindWatchConfig::from_config_and_env(&cfg);
+    let probe = default_desktop_probe();
+    let injector = default_key_injector();
+    let diag = focus_diagnostic(
+        probe.as_ref(),
+        injector.as_ref(),
+        watch_cfg.idle_floor_ms,
+        watch_cfg.enabled,
+    )
+    .await;
+
+    if !diag.capability.can_inject {
+        if let Some(ref detail) = diag.capability.detail {
+            eprintln!("warning: shortcut injection unavailable: {detail}");
+        }
+    }
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&diag)?);
+    } else {
+        let idle_str = diag
+            .snapshot
+            .idle_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| "unknown".to_string());
+        let gate_str = match diag.gate {
+            BindGate::Ready => "ready".to_string(),
+            BindGate::Skip(reason) => format!("skip ({})", reason.as_str()),
+        };
+        println!("platform: {}", diag.snapshot.platform);
+        println!("zed_running: {}", diag.snapshot.zed_running);
+        println!("focused_app: {}", diag.snapshot.focused_app.label());
+        println!("screen_locked: {}", diag.snapshot.screen_locked);
+        println!("idle: {idle_str} (floor {}ms)", diag.idle_floor_ms);
+        println!(
+            "injector: {} (can_inject={})",
+            diag.capability.mechanism, diag.capability.can_inject
+        );
+        println!("bind_watch_enabled: {}", diag.bind_watch_enabled);
+        println!("gate: {gate_str}");
+    }
+    Ok(0)
+}
+
+fn resolve_terminal_init_launcher() -> String {
+    if let Ok(home) = std::env::var("ZED_THREADS_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let cand = Path::new(trimmed).join("bin").join("zed-threads-launch");
+            if is_executable(&cand) {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "zed-thread".to_string())
+}
+
+async fn handle_terminal_init(
+    explicit_state_dir: Option<&Path>,
+    resolved_state_dir: &Path,
+) -> Result<i32> {
+    let Some(info) = daemon::read_daemon_info(resolved_state_dir) else {
+        println!(":");
+        return Ok(0);
+    };
+    let Ok(raw_token) = std::fs::read_to_string(resolved_state_dir.join("broker.token")) else {
+        println!(":");
+        return Ok(0);
+    };
+    let token = raw_token.trim();
+    if token.is_empty() {
+        println!(":");
+        return Ok(0);
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(400))
+        .build()
+    else {
+        println!(":");
+        return Ok(0);
+    };
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string());
+    let resp = match client
+        .post(format!("{}/ui/claim", info.bind_url))
+        .bearer_auth(token)
+        .json(&json!({ "cwd": cwd }))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            println!(":");
+            return Ok(0);
+        }
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        println!(":");
+        return Ok(0);
+    };
+    if val.get("claimed").and_then(Value::as_bool) != Some(true) {
+        println!(":");
+        return Ok(0);
+    }
+    let Some(sid) = val
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        println!(":");
+        return Ok(0);
+    };
+
+    let launcher = resolve_terminal_init_launcher();
+    let preserve_state_dir = explicit_state_dir.is_some()
+        || std::env::var("ZED_THREADS_STATE_DIR")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    if preserve_state_dir {
+        println!(
+            "exec {} --state-dir {} attach {}",
+            shell_quote_posix(&launcher),
+            shell_quote_posix(&resolved_state_dir.to_string_lossy()),
+            shell_quote_posix(sid)
+        );
+    } else {
+        println!(
+            "exec {} attach {}",
+            shell_quote_posix(&launcher),
+            shell_quote_posix(sid)
+        );
     }
     Ok(0)
 }

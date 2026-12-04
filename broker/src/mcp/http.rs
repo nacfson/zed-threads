@@ -31,10 +31,32 @@ pub struct AttachQuery {
     pub from_seq: u64,
     #[serde(default)]
     pub from_offset: u64,
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    pub bind: bool,
 }
 
 fn default_from_seq() -> u64 {
     1
+}
+
+fn deserialize_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid boolean query value: {other}"
+        ))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UiClaimBody {
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +103,7 @@ pub fn build_router(runtime: BrokerRuntime, auth: AuthState) -> Router {
     let protected = Router::new()
         .nest_service("/mcp", mcp_service)
         .route("/api/tool/{name}", post(handle_tool_call))
+        .route("/ui/claim", post(handle_ui_claim))
         .route("/sessions/{id}/attach", get(handle_attach_sse))
         .route("/sessions/{id}/pty-input", post(handle_pty_input))
         .route("/sessions/{id}/pty-resize", post(handle_pty_resize))
@@ -128,6 +151,26 @@ async fn handle_tool_call(
     }
 }
 
+async fn handle_ui_claim(
+    State(state): State<HttpAppState>,
+    Json(body): Json<UiClaimBody>,
+) -> impl IntoResponse {
+    let cwd = body
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let outcome = state.runtime.ui.claim_terminal_init(&cwd);
+    Json(json!({
+        "ok": true,
+        "claimed": outcome.claimed,
+        "session_id": outcome.session_id,
+        "title": outcome.title,
+    }))
+}
+
 async fn handle_attach_sse(
     State(state): State<HttpAppState>,
     AxumPath(session_id): AxumPath<String>,
@@ -161,6 +204,10 @@ async fn handle_attach_sse(
                 .into_response();
         }
     };
+
+    if q.bind {
+        state.runtime.ui.mark_bound(&session_id);
+    }
 
     if matches!(session.driver, DriverKind::PtyShell | DriverKind::PtyTui) {
         let store = state.runtime.core.store.clone();

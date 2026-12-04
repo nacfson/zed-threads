@@ -7,7 +7,9 @@ use crate::core::BrokerCore;
 use crate::drivers::json_cli::{run_json_cli_turn, ActiveCliRegistry};
 use crate::drivers::pty::{run_discrete_shell_command, PtySessionManager};
 use crate::drivers::{default_backend_name, resolve_cli_binary};
+use crate::zed::binder::{BindWatchConfig, OpenPolicy, UiBinder};
 use crate::zed::default_zed_data_dirs;
+use crate::zed::desktop::{DesktopProbe, KeyInjector};
 use crate::zed::prune::{prune_zed_databases, PruneOptions};
 use crate::zed::sqlite::{discover_zed_threads, discover_zed_workspaces};
 use chrono::Utc;
@@ -30,6 +32,7 @@ pub struct BrokerRuntime {
     pub core: BrokerCore,
     pub active_cli: ActiveCliRegistry,
     pub pty: PtySessionManager,
+    pub ui: UiBinder,
     pub bin_dir: PathBuf,
     pub subscriber_count: Arc<AtomicUsize>,
     worker_locks: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
@@ -38,10 +41,32 @@ pub struct BrokerRuntime {
 impl BrokerRuntime {
     pub fn open(state_dir: &Path, bin_dir: Option<PathBuf>) -> Result<Self> {
         let core = BrokerCore::open(state_dir)?;
+        let ui = UiBinder::with_defaults(core.store.clone(), &core.config);
         Ok(Self {
             core,
             active_cli: ActiveCliRegistry::default(),
             pty: PtySessionManager::default(),
+            ui,
+            bin_dir: bin_dir.unwrap_or_else(resolve_bin_dir),
+            subscriber_count: Arc::new(AtomicUsize::new(0)),
+            worker_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        })
+    }
+
+    pub fn open_with_ui(
+        state_dir: &Path,
+        bin_dir: Option<PathBuf>,
+        probe: Arc<dyn DesktopProbe>,
+        injector: Arc<dyn KeyInjector>,
+        watch_cfg: BindWatchConfig,
+    ) -> Result<Self> {
+        let core = BrokerCore::open(state_dir)?;
+        let ui = UiBinder::new(core.store.clone(), probe, injector, watch_cfg);
+        Ok(Self {
+            core,
+            active_cli: ActiveCliRegistry::default(),
+            pty: PtySessionManager::default(),
+            ui,
             bin_dir: bin_dir.unwrap_or_else(resolve_bin_dir),
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             worker_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -112,6 +137,7 @@ impl BrokerRuntime {
         }
         let mut removed = Vec::new();
         for sid in to_delete {
+            self.ui.cancel_session(&sid);
             let _ = self.core.turns.clear_queue(&sid);
             self.active_cli.interrupt(&sid);
             self.pty.kill(&sid);
@@ -147,6 +173,7 @@ impl BrokerRuntime {
             "session_create" => self.tool_session_create(args, false).await,
             "session_list" => self.tool_session_list(args, false),
             "session_status" => self.tool_session_status(args),
+            "session_open" => self.tool_session_open(args).await,
             "session_delete" => self.tool_session_delete(args, bypass_governance),
             "turn_send" => self.tool_turn_send(args, false).await,
             "turn_steer" => self.tool_turn_steer(args).await,
@@ -159,6 +186,7 @@ impl BrokerRuntime {
             // --- Backward-Compatible Legacy `thread_*` Aliases ---
             "thread_create" => self.tool_session_create(args, true).await,
             "thread_list" => self.tool_session_list(args, true),
+            "thread_open" => self.tool_session_open(args).await,
             "thread_send" => self.tool_turn_send(args, true).await,
             "thread_logs" => self.tool_thread_logs(args),
             "thread_delete" => self.tool_session_delete(args, bypass_governance),
@@ -323,6 +351,7 @@ impl BrokerRuntime {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
 
+        let ui_bind = resolve_create_ui_bind(args);
         let now = Utc::now();
         let session = Session {
             session_id: sid.clone(),
@@ -335,7 +364,7 @@ impl BrokerRuntime {
             driver_session_id: None,
             profile_name,
             state: SessionState::Idle,
-            ui_bind: UiBindState::Unbound,
+            ui_bind,
             capabilities: driver.capabilities(),
             pid: None,
             next_event_seq: 1,
@@ -431,6 +460,29 @@ impl BrokerRuntime {
             "thread": LegacyThreadRecord::from(&session),
             "turns": turns,
             "queued_turns": self.core.turns.queued_len(sid),
+        }))
+    }
+
+    async fn tool_session_open(&self, args: &Value) -> Result<Value> {
+        let sid = args
+            .get("session_id")
+            .or_else(|| args.get("thread_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrokerError::InvalidArgument("session_id is required".into()))?;
+        let defer = args.get("defer").and_then(Value::as_bool).unwrap_or(false);
+        let policy = if defer {
+            OpenPolicy::Defer
+        } else {
+            OpenPolicy::FocusSafeNow
+        };
+        let outcome = self.ui.open_session(sid, policy).await?;
+        let session = self.core.store.get_session(sid)?;
+        let thread = session.as_ref().map(LegacyThreadRecord::from);
+        Ok(json!({
+            "ok": true,
+            "open": outcome,
+            "session": session,
+            "thread": thread,
         }))
     }
 
@@ -877,6 +929,42 @@ pub struct SubscriberGuard {
     counter: Arc<AtomicUsize>,
 }
 
+fn env_is_truthy(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn resolve_create_ui_bind(args: &Value) -> UiBindState {
+    if args.get("no_open").and_then(Value::as_bool) == Some(true) {
+        return UiBindState::Unbound;
+    }
+    if let Some(open) = args.get("open").and_then(Value::as_bool) {
+        return if open {
+            UiBindState::Pending
+        } else {
+            UiBindState::Unbound
+        };
+    }
+    if let Some(defer_ui) = args.get("defer_ui").and_then(Value::as_bool) {
+        return if defer_ui {
+            UiBindState::Pending
+        } else {
+            UiBindState::Unbound
+        };
+    }
+    if env_is_truthy("ZED_THREADS_NO_OPEN") {
+        return UiBindState::Unbound;
+    }
+    UiBindState::Pending
+}
+
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
@@ -928,7 +1016,7 @@ pub fn mcp_tools_list() -> Vec<Tool> {
         ),
         Tool::new(
             Cow::Borrowed("session_create"),
-            Cow::Borrowed("Create a background coding-agent or shell session without stealing editor focus."),
+            Cow::Borrowed("Create a background coding-agent or shell session without stealing editor focus (defers Zed Terminal Thread auto-bind unless opted out)."),
             schema_obj(
                 json!({
                     "workspace_id": { "type": "string" },
@@ -937,9 +1025,22 @@ pub fn mcp_tools_list() -> Vec<Tool> {
                     "title": { "type": "string" },
                     "profile": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "wait": { "type": "boolean", "default": false }
+                    "wait": { "type": "boolean", "default": false },
+                    "open": { "type": "boolean", "default": true },
+                    "no_open": { "type": "boolean", "default": false }
                 }),
                 &[],
+            ),
+        ),
+        Tool::new(
+            Cow::Borrowed("session_open"),
+            Cow::Borrowed("Focus-safely open a session in a Zed Terminal Thread now (when Zed is focused) or queue it for deferred auto-bind."),
+            schema_obj(
+                json!({
+                    "session_id": { "type": "string" },
+                    "defer": { "type": "boolean", "default": false }
+                }),
+                &["session_id"],
             ),
         ),
         Tool::new(
@@ -1049,9 +1150,22 @@ pub fn mcp_tools_list() -> Vec<Tool> {
                     "backend": { "type": "string", "enum": ["shell", "agy", "claude", "codex", "opencode"] },
                     "cwd": { "type": "string" },
                     "title": { "type": "string" },
-                    "wait": { "type": "boolean", "default": false }
+                    "wait": { "type": "boolean", "default": false },
+                    "open": { "type": "boolean", "default": true },
+                    "no_open": { "type": "boolean", "default": false }
                 }),
                 &[],
+            ),
+        ),
+        Tool::new(
+            Cow::Borrowed("thread_open"),
+            Cow::Borrowed("Legacy alias for session_open."),
+            schema_obj(
+                json!({
+                    "thread_id": { "type": "string" },
+                    "defer": { "type": "boolean", "default": false }
+                }),
+                &["thread_id"],
             ),
         ),
         Tool::new(
