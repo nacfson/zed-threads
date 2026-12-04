@@ -8,7 +8,7 @@ use zed_threads_broker::core::env::clean_agent_env_from;
 use zed_threads_broker::core::governance::GovernanceBroker;
 use zed_threads_broker::core::model::{
     new_session_id, ApprovalRequest, ApprovalStatus, BrokerError, DriverKind, EventKind,
-    PolicyConfig, Session, SessionState, BROADCAST_CAPACITY,
+    PolicyConfig, Session, SessionState, UiBindState, BROADCAST_CAPACITY,
 };
 use zed_threads_broker::core::store::{BrokerStore, LosslessEventCursor};
 use zed_threads_broker::core::workspace::WorkspaceManager;
@@ -61,6 +61,7 @@ fn make_session(store: &BrokerStore, ws_id: &str, cwd: &Path) -> Session {
         driver_session_id: None,
         profile_name: None,
         state: SessionState::Idle,
+        ui_bind: UiBindState::Unbound,
         capabilities: driver.capabilities(),
         pid: None,
         next_event_seq: 1,

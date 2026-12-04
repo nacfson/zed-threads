@@ -1,8 +1,8 @@
 use crate::core::env::{set_owner_only_dir, set_owner_only_file};
 use crate::core::model::{
     ApprovalRequest, ApprovalStatus, BrokerError, DriverKind, EventKind, EventsPage, PtyBytesPage,
-    Result, Session, SessionEvent, SessionState, Turn, TurnMode, TurnStatus, Workspace,
-    WorkspaceKind, BROADCAST_CAPACITY, DEFAULT_MAX_LOG_BYTES,
+    Result, Session, SessionEvent, SessionState, Turn, TurnMode, TurnStatus, UiBindState,
+    Workspace, WorkspaceKind, BROADCAST_CAPACITY, DEFAULT_MAX_LOG_BYTES,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     earliest_byte_offset INTEGER NOT NULL DEFAULT 0,
     last_exit_code INTEGER,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    ui_bind TEXT NOT NULL DEFAULT 'unbound'
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -80,6 +81,26 @@ fn parse_dt(s: &str) -> Result<DateTime<Utc>> {
         .map_err(|e| BrokerError::InvalidArgument(format!("invalid timestamp '{s}': {e}")))
 }
 
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    if !cols.iter().any(|c| c == "ui_bind") {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN ui_bind TEXT NOT NULL DEFAULT 'unbound'",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_ui_bind ON sessions(ui_bind)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn open_db(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
     let _ = set_owner_only_file(db_path);
@@ -89,6 +110,7 @@ fn open_db(db_path: &Path) -> Result<Connection> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    migrate_schema(&conn)?;
     Ok(conn)
 }
 
@@ -361,8 +383,9 @@ impl BrokerStore {
             "INSERT INTO sessions (
                 session_id, workspace_id, cwd, parent_session_id, title, driver, cli_name,
                 driver_session_id, profile_name, state, pid, next_event_seq, earliest_event_seq,
-                next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at,
+                ui_bind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 s.session_id,
                 s.workspace_id,
@@ -382,6 +405,7 @@ impl BrokerStore {
                 s.last_exit_code,
                 s.created_at.to_rfc3339(),
                 s.updated_at.to_rfc3339(),
+                s.ui_bind.as_str(),
             ],
         )?;
         Ok(())
@@ -392,7 +416,8 @@ impl BrokerStore {
         conn.query_row(
             "SELECT session_id, workspace_id, cwd, parent_session_id, title, driver, cli_name,
                     driver_session_id, profile_name, state, pid, next_event_seq, earliest_event_seq,
-                    next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at
+                    next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at,
+                    ui_bind
              FROM sessions WHERE session_id = ?1",
             params![session_id],
             Self::row_to_session,
@@ -410,7 +435,8 @@ impl BrokerStore {
         let mut stmt = conn.prepare(
             "SELECT session_id, workspace_id, cwd, parent_session_id, title, driver, cli_name,
                     driver_session_id, profile_name, state, pid, next_event_seq, earliest_event_seq,
-                    next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at
+                    next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at,
+                    ui_bind
              FROM sessions ORDER BY created_at ASC",
         )?;
         let all = stmt
@@ -434,6 +460,40 @@ impl BrokerStore {
                 true
             })
             .collect())
+    }
+
+    pub fn update_session_ui_bind(
+        &self,
+        session_id: &str,
+        ui_bind: UiBindState,
+    ) -> Result<Session> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET ui_bind = ?1, updated_at = ?2 WHERE session_id = ?3",
+                params![ui_bind.as_str(), now, session_id],
+            )?;
+        }
+        self.get_session(session_id)?
+            .ok_or_else(|| BrokerError::NotFound(format!("session {session_id}")))
+    }
+
+    pub fn list_pending_ui_sessions(&self) -> Result<Vec<Session>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, workspace_id, cwd, parent_session_id, title, driver, cli_name,
+                    driver_session_id, profile_name, state, pid, next_event_seq, earliest_event_seq,
+                    next_byte_offset, earliest_byte_offset, last_exit_code, created_at, updated_at,
+                    ui_bind
+             FROM sessions
+             WHERE ui_bind = 'pending' AND state NOT IN ('stopped', 'failed')
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::row_to_session)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn count_active_sessions(&self) -> Result<usize> {
@@ -533,6 +593,7 @@ impl BrokerStore {
         let state_s: String = row.get(9)?;
         let created_s: String = row.get(16)?;
         let updated_s: String = row.get(17)?;
+        let ui_bind_s: String = row.get(18)?;
         Ok(Session {
             session_id: row.get(0)?,
             workspace_id: row.get(1)?,
@@ -544,6 +605,7 @@ impl BrokerStore {
             driver_session_id: row.get(7)?,
             profile_name: row.get(8)?,
             state: SessionState::from_db(&state_s).unwrap_or(SessionState::Idle),
+            ui_bind: UiBindState::from_db(&ui_bind_s).unwrap_or(UiBindState::Unbound),
             capabilities: driver.capabilities(),
             pid: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
             next_event_seq: row.get::<_, i64>(11)?.max(1) as u64,

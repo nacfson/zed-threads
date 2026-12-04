@@ -5,7 +5,7 @@ use std::path::Path;
 use tempfile::TempDir;
 use zed_threads_broker::core::model::{
     new_session_id, new_turn_id, DriverKind, EventKind, Session, SessionState, Turn, TurnMode,
-    TurnStatus,
+    TurnStatus, UiBindState,
 };
 use zed_threads_broker::core::store::BrokerStore;
 use zed_threads_broker::core::workspace::WorkspaceManager;
@@ -28,6 +28,7 @@ fn make_session(store: &BrokerStore, ws_id: &str, cwd: &Path, driver: DriverKind
         driver_session_id: None,
         profile_name: None,
         state: SessionState::Idle,
+        ui_bind: UiBindState::Unbound,
         capabilities: driver.capabilities(),
         pid: None,
         next_event_seq: 1,

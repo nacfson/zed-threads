@@ -1,7 +1,7 @@
 use crate::core::env::resolve_bin_dir;
 use crate::core::model::{
     new_session_id, ApprovalRequest, ApprovalStatus, BrokerError, DriverKind, EventKind,
-    LegacyThreadRecord, Result, Session, SessionState, TurnMode,
+    LegacyThreadRecord, Result, Session, SessionState, TurnMode, UiBindState,
 };
 use crate::core::BrokerCore;
 use crate::drivers::json_cli::{run_json_cli_turn, ActiveCliRegistry};
@@ -335,6 +335,7 @@ impl BrokerRuntime {
             driver_session_id: None,
             profile_name,
             state: SessionState::Idle,
+            ui_bind: UiBindState::Unbound,
             capabilities: driver.capabilities(),
             pid: None,
             next_event_seq: 1,

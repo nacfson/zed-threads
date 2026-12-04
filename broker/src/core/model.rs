@@ -10,6 +10,7 @@ pub const DEFAULT_MAX_CONCURRENT_SESSIONS: usize = 16;
 pub const DEFAULT_MAX_QUEUED_TURNS: usize = 32;
 pub const DEFAULT_MAX_SUBSCRIBERS: usize = 64;
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_BIND_IDLE_MS: u64 = 800;
 pub const BROADCAST_CAPACITY: usize = 1024;
 
 #[derive(Debug, Error)]
@@ -201,6 +202,44 @@ pub struct SessionCapabilities {
     pub attach_pty: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiBindState {
+    #[default]
+    Unbound,
+    Pending,
+    Bound,
+}
+
+impl UiBindState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unbound => "unbound",
+            Self::Pending => "pending",
+            Self::Bound => "bound",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self> {
+        match s {
+            "unbound" => Ok(Self::Unbound),
+            "pending" => Ok(Self::Pending),
+            "bound" => Ok(Self::Bound),
+            other => Err(BrokerError::InvalidArgument(format!(
+                "unknown ui_bind state: {other}"
+            ))),
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Unbound => "-",
+            Self::Pending => "defer",
+            Self::Bound => "ui",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub session_id: String,
@@ -213,6 +252,8 @@ pub struct Session {
     pub driver_session_id: Option<String>,
     pub profile_name: Option<String>,
     pub state: SessionState,
+    #[serde(default)]
+    pub ui_bind: UiBindState,
     pub capabilities: SessionCapabilities,
     pub pid: Option<u32>,
     pub next_event_seq: u64,
@@ -222,6 +263,13 @@ pub struct Session {
     pub last_exit_code: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Session {
+    pub fn is_bindable_by_watcher(&self) -> bool {
+        self.ui_bind == UiBindState::Pending
+            && !matches!(self.state, SessionState::Stopped | SessionState::Failed)
+    }
 }
 
 /// Backward-compatible projection matching legacy Python `ThreadRecord.to_dict()`.
@@ -259,8 +307,8 @@ impl From<&Session> for LegacyThreadRecord {
             pgid: s.pid,
             backend_session_id: s.driver_session_id.clone(),
             parent_thread_id: s.parent_session_id.clone(),
-            ui_bound: false,
-            defer_ui: false,
+            ui_bound: s.ui_bind == UiBindState::Bound,
+            defer_ui: s.ui_bind == UiBindState::Pending,
             created_at: s.created_at.to_rfc3339(),
             updated_at: s.updated_at.to_rfc3339(),
             last_exit_code: s.last_exit_code,
@@ -452,6 +500,10 @@ pub struct BrokerConfig {
     pub max_log_bytes: u64,
     #[serde(default)]
     pub on_approval_hook: Option<String>,
+    #[serde(default = "default_bind_watch_enabled")]
+    pub bind_watch_enabled: bool,
+    #[serde(default = "default_bind_idle_ms")]
+    pub bind_idle_ms: u64,
 }
 
 fn default_port() -> u16 {
@@ -469,6 +521,12 @@ fn default_max_subscribers() -> usize {
 fn default_max_log_bytes() -> u64 {
     DEFAULT_MAX_LOG_BYTES
 }
+fn default_bind_watch_enabled() -> bool {
+    true
+}
+fn default_bind_idle_ms() -> u64 {
+    DEFAULT_BIND_IDLE_MS
+}
 
 impl Default for BrokerConfig {
     fn default() -> Self {
@@ -481,6 +539,8 @@ impl Default for BrokerConfig {
             max_subscribers: DEFAULT_MAX_SUBSCRIBERS,
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
             on_approval_hook: None,
+            bind_watch_enabled: true,
+            bind_idle_ms: DEFAULT_BIND_IDLE_MS,
         }
     }
 }
