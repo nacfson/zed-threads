@@ -253,7 +253,25 @@ fn test_jsonc_merge_and_unmerge_settings_and_index() {
     )
     .unwrap();
 
+    #[cfg(unix)]
+    let (settings_ino_before, keymap_ino_before) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            fs::metadata(&settings_path).unwrap().ino(),
+            fs::metadata(&keymap_path).unwrap().ino(),
+        )
+    };
+
     let merged = merge_zed_settings(&settings_path, "/opt/bin/zed-threads-launch", true).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&settings_path).unwrap().ino(),
+            settings_ino_before,
+            "merge_zed_settings must preserve inode so Zed inotify hot-reload stays attached"
+        );
+    }
     assert!(tmp.path().join("settings.json.bak-zed-threads").exists());
     assert_eq!(merged["theme"], "One Dark");
     assert!(merged.get("agent_servers").is_none());
@@ -267,6 +285,15 @@ fn test_jsonc_merge_and_unmerge_settings_and_index() {
     );
 
     let merged_km = merge_zed_keymap(&keymap_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&keymap_path).unwrap().ino(),
+            keymap_ino_before,
+            "merge_zed_keymap must preserve inode so Zed inotify hot-reload stays attached"
+        );
+    }
     let arr = merged_km.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["bindings"]["ctrl-alt-shift-t"], "agent::NewTerminalThread");

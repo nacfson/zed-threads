@@ -111,7 +111,7 @@ pub fn merge_zed_settings(path: &Path, launcher_path: &str, backup: bool) -> Res
         fs::create_dir_all(parent)?;
     }
     let out = Value::Object(root);
-    write_pretty_json_atomic(path, &out)?;
+    write_pretty_json_preserve_inode(path, &out)?;
     Ok(out)
 }
 
@@ -151,7 +151,7 @@ pub fn unmerge_zed_settings(path: &Path) -> Result<bool> {
     }
 
     if changed {
-        write_pretty_json_atomic(path, &Value::Object(root))?;
+        write_pretty_json_preserve_inode(path, &Value::Object(root))?;
     }
     Ok(changed)
 }
@@ -216,7 +216,7 @@ pub fn merge_zed_keymap(path: &Path) -> Result<Value> {
         fs::create_dir_all(parent)?;
     }
     let out = Value::Array(entries);
-    write_pretty_json_atomic(path, &out)?;
+    write_pretty_json_preserve_inode(path, &out)?;
     Ok(out)
 }
 
@@ -255,7 +255,7 @@ pub fn unmerge_zed_keymap(path: &Path) -> Result<bool> {
     }
 
     if changed {
-        write_pretty_json_atomic(path, &Value::Array(kept))?;
+        write_pretty_json_preserve_inode(path, &Value::Array(kept))?;
     }
     Ok(changed)
 }
@@ -344,6 +344,16 @@ pub fn remove_from_extensions_index(index_path: &Path) -> Result<bool> {
         write_pretty_json_atomic(index_path, &data)?;
     }
     Ok(removed)
+}
+
+// Zed watches settings.json and keymap.json by file inode on Linux; replacing via rename breaks hot-reload.
+fn write_pretty_json_preserve_inode(path: &Path, value: &Value) -> Result<()> {
+    if path.exists() {
+        let text = serde_json::to_string_pretty(value)? + "\n";
+        fs::write(path, text)?;
+        return Ok(());
+    }
+    write_pretty_json_atomic(path, value)
 }
 
 fn write_pretty_json_atomic(path: &Path, value: &Value) -> Result<()> {
